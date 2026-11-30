@@ -37,17 +37,19 @@ func (c *Core) prepareCLIHostTLS(ctx context.Context, cfg *EffectiveExecutionCon
 		endpoints = append(endpoints, global.DefaultLocalEndpoint)
 	}
 	trusted := map[string]string{}
+	local := map[string]bool{}
 	for _, endpoint := range endpoints {
+		origin, err := hosttls.Origin(endpoint)
+		if err != nil {
+			continue
+		}
+		local[origin] = true
 		certificate, err := c.LocalHostTLSCertificate(ctx, endpoint)
 		if err != nil {
 			return err
 		}
 		if certificate == "" {
 			continue
-		}
-		origin, err := hosttls.Origin(endpoint)
-		if err != nil {
-			return err
 		}
 		if _, _, err := hosttls.ParseTrust(endpoint, certificate); err != nil {
 			selected := ""
@@ -104,5 +106,5 @@ func (c *Core) prepareCLIHostTLS(ctx context.Context, cfg *EffectiveExecutionCon
 	} else if filepath.Dir(cfg.Env["NODE_EXTRA_CA_CERTS"]) == dir && strings.HasPrefix(filepath.Base(cfg.Env["NODE_EXTRA_CA_CERTS"]), "cli-ca-") {
 		cfg.Env["NODE_EXTRA_CA_CERTS"] = ""
 	}
-	return c.prepareCLIHostTLSRoutes(ctx, cfg, trusted)
+	return c.prepareCLIHostTLSRoutes(ctx, cfg, trusted, local)
 }

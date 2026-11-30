@@ -1,18 +1,18 @@
-# PrAImate 1.3.10
+# PrAImate 1.3.11
 
-[Install Desktop, Server or Android](https://github.com/sPROFFEs/PrAImate/blob/v1.3.10/docs/INSTALLATION.md).
+[Install Desktop, Server or Android](https://github.com/sPROFFEs/PrAImate/blob/v1.3.11/docs/INSTALLATION.md).
 
-- PrAImate CLI keeps responding while the model is streaming, even on turns
-  longer than three minutes. A stalled stream still times out, and the caller
-  can set a deadline or cancel it. Thanks to @phoenixsite for the fix in #72
-  for #71.
-- Return to a running chat after switching sections to see its live activity and
-  stop the current turn. The composer stays locked until the turn ends, then the
-  saved reply appears automatically. #74
-- Document chat folds tool calls, reasoning and progress into an activity panel
-  you can expand. Permission requests remain visible. #73
+- Local LLM HTTPS connections can recover a missing intermediate certificate via
+  the issuer URL when the completed chain leads to a trusted root. Hostname and
+  expiry checks still apply. Downloaded certificates cannot become trust anchors.
+- PrAImate CLI, model discovery, and managed OpenCode and PrAImate Code sessions
+  share the same TLS verification. Existing host exceptions and imported CAs
+  continue to work.
+- Host Settings offers the existing confirmation for issuer errors from CLI
+  runtimes. If an endpoint does not provide a usable issuer URL or its root is
+  unknown, configure the server's full chain or import a public CA for that host.
 
 Desktop and Server packages include **Linux ARM64/aarch64**. Shared standalone
-tools appear once per platform. The signed Android preview is **1.3.10**.
+tools appear once per platform. The signed Android preview is **1.3.11**.
 `SHA256SUMS` covers the release artifacts, including the Windows compatibility
 aliases.

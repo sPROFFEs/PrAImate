@@ -36,7 +36,7 @@ func Origin(endpoint string) (string, error) {
 	if port == "" {
 		port = "443"
 	}
-	return "https://" + net.JoinHostPort(strings.ToLower(u.Hostname()), port), nil
+	return (&url.URL{Scheme: "https", Host: net.JoinHostPort(strings.ToLower(u.Hostname()), port)}).String(), nil
 }
 
 func Validate(endpoint, certificate string) (*x509.Certificate, error) {
@@ -124,37 +124,87 @@ func (t originTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func Client(endpoint, certificate string, timeout time.Duration) (*http.Client, error) {
+	return clientWithIssuers(endpoint, certificate, timeout, fetchIssuer)
+}
+
+func clientWithIssuers(endpoint, certificate string, timeout time.Duration, fetch issuerFetcher) (*http.Client, error) {
 	client := &http.Client{Timeout: timeout}
-	if certificate == "" {
+	origin, err := Origin(endpoint)
+	if err != nil {
+		if certificate != "" {
+			return nil, err
+		}
 		return client, nil
 	}
-	trust, certs, err := ParseTrust(endpoint, certificate)
-	if err != nil {
-		return nil, err
+	var roots *x509.CertPool
+	var pin *x509.Certificate
+	if certificate != "" {
+		trust, certs, err := ParseTrust(endpoint, certificate)
+		if err != nil {
+			return nil, err
+		}
+		roots, err = x509.SystemCertPool()
+		if err != nil || roots == nil {
+			roots = x509.NewCertPool()
+		}
+		for _, cert := range certs {
+			roots.AddCert(cert)
+		}
+		if trust.Certificate != "" {
+			pin = certs[0]
+		}
 	}
-	origin, _ := Origin(endpoint)
-	roots, err := x509.SystemCertPool()
-	if err != nil || roots == nil {
-		roots = x509.NewCertPool()
-	}
-	for _, cert := range certs {
-		roots.AddCert(cert)
-	}
+	u, _ := url.Parse(origin)
 	normal := http.DefaultTransport.(*http.Transport).Clone()
 	trusted := normal.Clone()
-	trusted.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots, VerifyConnection: func(state tls.ConnectionState) error {
-		if trust.Certificate != "" && (len(state.PeerCertificates) == 0 || !bytes.Equal(state.PeerCertificates[0].Raw, certs[0].Raw)) {
+	verify := func(ctx context.Context, state tls.ConnectionState) error {
+		if pin != nil && (len(state.PeerCertificates) == 0 || !bytes.Equal(state.PeerCertificates[0].Raw, pin.Raw)) {
 			return errors.New("trusted host certificate changed; review the new certificate")
 		}
-		return nil
-	}}
-	client.Transport = originTransport{origin: origin, trusted: trusted, normal: normal}
-	client.CheckRedirect = func(req *http.Request, _ []*http.Request) error {
-		redirectOrigin, _ := Origin(req.URL.String())
-		if redirectOrigin != origin {
-			return http.ErrUseLastResponse
+		if err := verifyServerChain(ctx, state.PeerCertificates, u.Hostname(), roots, fetch); err != nil {
+			return &tls.CertificateVerificationError{UnverifiedCertificates: state.PeerCertificates, Err: err}
 		}
 		return nil
+	}
+	// Replace the built-in check with full verification during the same
+	// handshake. The default verifier cannot add missing intermediates.
+	trusted.TLSClientConfig = &tls.Config{
+		MinVersion: tls.VersionTLS12, InsecureSkipVerify: true,
+		VerifyConnection: func(state tls.ConnectionState) error { return verify(context.Background(), state) },
+	}
+	trusted.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		config := trusted.TLSClientConfig.Clone()
+		config.ServerName, _, _ = net.SplitHostPort(addr)
+		if strings.EqualFold(addr, u.Host) {
+			config.VerifyConnection = func(state tls.ConnectionState) error { return verify(ctx, state) }
+		} else {
+			// An HTTPS proxy's own TLS connection uses its hostname and
+			// system trust. The origin verification runs inside its tunnel.
+			config.InsecureSkipVerify = false
+			config.VerifyConnection = nil
+		}
+		conn, err := trusted.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		ctx, cancel := context.WithTimeout(ctx, trusted.TLSHandshakeTimeout)
+		defer cancel()
+		tlsConn := tls.Client(conn, config)
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			conn.Close()
+			return nil, err
+		}
+		return tlsConn, nil
+	}
+	client.Transport = originTransport{origin: origin, trusted: trusted, normal: normal}
+	if certificate != "" {
+		client.CheckRedirect = func(req *http.Request, _ []*http.Request) error {
+			redirectOrigin, _ := Origin(req.URL.String())
+			if redirectOrigin != origin {
+				return http.ErrUseLastResponse
+			}
+			return nil
+		}
 	}
 	return client, nil
 }

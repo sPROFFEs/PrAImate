@@ -1,8 +1,7 @@
 package core
 
-// Bun versions differ in their support for partial certificate chains. Route
-// explicitly trusted local providers through the same Go verifier as discovery
-// and praimate-cli, rather than relying on NODE_EXTRA_CA_CERTS to trust a leaf.
+// Local HTTPS providers use the same issuer recovery and explicit trust as
+// discovery and praimate-cli, regardless of the child runtime's TLS library.
 
 import (
 	"context"
@@ -33,7 +32,12 @@ type cliHostTLSBridge struct {
 	server          *http.Server
 	endpoint, token string
 	mu              sync.RWMutex
-	origins         map[string]string
+	routes          map[string]cliTLSRoute
+}
+
+type cliTLSRoute struct {
+	origin        string
+	requiresTrust bool
 }
 
 func (c *Core) localTLSBridge() (*cliHostTLSBridge, error) {
@@ -53,7 +57,7 @@ func (c *Core) localTLSBridge() (*cliHostTLSBridge, error) {
 	if err != nil {
 		return nil, err
 	}
-	b := &cliHostTLSBridge{core: c, endpoint: "http://" + listener.Addr().String(), token: hex.EncodeToString(secret[:]), origins: map[string]string{}}
+	b := &cliHostTLSBridge{core: c, endpoint: "http://" + listener.Addr().String(), token: hex.EncodeToString(secret[:]), routes: map[string]cliTLSRoute{}}
 	b.server = &http.Server{Handler: b, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 64 << 10}
 	c.cliTLSBridge = b
 	go func() { _ = b.server.Serve(listener) }()
@@ -72,11 +76,12 @@ func (c *Core) closeCLIHostTLS() error {
 	return nil
 }
 
-func (b *cliHostTLSBridge) route(endpoint string) string {
+func (b *cliHostTLSBridge) route(endpoint string, requiresTrust bool) string {
 	origin, _ := hosttls.Origin(endpoint)
-	id := fmt.Sprintf("%x", sha256.Sum256([]byte(origin)))
+	// Keep existing sessions tied to the consent policy they launched with.
+	id := fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%s/%t", origin, requiresTrust))))
 	b.mu.Lock()
-	b.origins[id] = origin
+	b.routes[id] = cliTLSRoute{origin: origin, requiresTrust: requiresTrust}
 	b.mu.Unlock()
 	u, _ := url.Parse(endpoint) // Origin already validated this HTTPS URL.
 	u.Scheme, u.Host = "http", strings.TrimPrefix(b.endpoint, "http://")
@@ -95,15 +100,16 @@ func (b *cliHostTLSBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	id, path, _ := strings.Cut(strings.TrimPrefix(r.URL.EscapedPath(), "/"), "/")
 	b.mu.RLock()
-	origin := b.origins[id]
+	route := b.routes[id]
 	b.mu.RUnlock()
+	origin := route.origin
 	if origin == "" {
 		http.NotFound(w, r)
 		return
 	}
 	// Re-read consent for every request: removing trust also stops existing CLIs.
 	material, err := b.core.LocalHostTLSCertificate(r.Context(), origin)
-	if err != nil || material == "" {
+	if err != nil || (route.requiresTrust && material == "") {
 		http.Error(w, "Local LLM certificate trust is unavailable or was revoked; review Local LLM settings", http.StatusForbidden)
 		return
 	}
@@ -151,7 +157,7 @@ func cliTLSObject(parent map[string]any, key string) (map[string]any, error) {
 	return object, nil
 }
 
-func (c *Core) prepareCLIHostTLSRoutes(ctx context.Context, cfg *EffectiveExecutionConfig, trusted map[string]string) error {
+func (c *Core) prepareCLIHostTLSRoutes(ctx context.Context, cfg *EffectiveExecutionConfig, trusted map[string]string, local map[string]bool) error {
 	routes, _, err := ollama.ConfiguredOpenCodeRoutes(cfg.Cwd)
 	if err != nil {
 		return err
@@ -184,20 +190,23 @@ func (c *Core) prepareCLIHostTLSRoutes(ctx context.Context, cfg *EffectiveExecut
 		if err != nil {
 			continue
 		}
-		if trusted[origin] == "" {
-			material, err := c.LocalHostTLSCertificate(ctx, origin)
+		material := trusted[origin]
+		if material == "" {
+			material, err = c.LocalHostTLSCertificate(ctx, origin)
 			if err != nil {
 				return err
 			}
-			if material == "" {
+			if material == "" && !local[origin] {
 				continue
 			}
-			if _, _, err := hosttls.ParseTrust(origin, material); err != nil {
-				selected, _, _ := strings.Cut(cfg.Model, "/")
-				if name == selected || (cfg.Local != nil && name == "praimate-local") {
-					return err
+			if material != "" {
+				if _, _, err := hosttls.ParseTrust(origin, material); err != nil {
+					selected, _, _ := strings.Cut(cfg.Model, "/")
+					if name == selected || (cfg.Local != nil && name == "praimate-local") {
+						return err
+					}
+					continue
 				}
-				continue
 			}
 		}
 		provider, err := cliTLSObject(providers, name)
@@ -217,7 +226,7 @@ func (c *Core) prepareCLIHostTLSRoutes(ctx context.Context, cfg *EffectiveExecut
 			return err
 		}
 		headers[cliTLSHeader] = bridge.token
-		options["baseURL"], options["headers"] = bridge.route(route.Endpoint), headers
+		options["baseURL"], options["headers"] = bridge.route(route.Endpoint, material != ""), headers
 		provider["options"], providers[name] = options, provider
 		changed = true
 	}

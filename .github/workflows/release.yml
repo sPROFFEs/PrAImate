@@ -50,6 +50,7 @@ jobs:
         run: |
           go test ./internal/studio ./cmd/praimate ./internal/installer ./internal/launcher ./internal/remote ./internal/cloudflared ./internal/serverboot ./internal/updater ./internal/orchestrator
           go test ./internal/core -run '^(TestRegisterManagedREAUsesSharedCatalogueAndPreservesDisabledState|TestManagedKnowledgeFallsBackWhenGraphifyQueryFails|TestNativeIdleTimeoutResetsOnActivity|TestNativeIdleTimeoutCutsSilentStream|TestNativeCompletionPreservesCallerDeadline)$'
+          go test ./internal/hosttls
           go test ./internal/store -run '^TestVerifyPasswordDoesNotOpenOrChangeDatabase$'
           go test -tags server ./internal/updater
           python3 scripts/edition_test.py
@@ -66,6 +67,7 @@ jobs:
           npm run test:studio
           npm run test:chat-search
           npm run test:chat-activity
+          node --test src/lib/localHostCertificate.test.js
           node --test ../../../internal/studio/extension/extension.test.js
           node --test src/lib/WorkerGraph.test.js src/lib/workerBoard.test.js
 
