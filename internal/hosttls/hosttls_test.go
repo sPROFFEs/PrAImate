@@ -63,9 +63,16 @@ func TestCertificateContextCannotLeakToAnotherOrigin(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := WithCertificate(context.Background(), s.URL, certificate.PEM)
-	client, err := ContextClient(ctx, "https://different.example", time.Second)
-	if err != nil || client.Transport != nil {
-		t.Fatal("scoped context applied trust to another host")
+	other := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer other.Close()
+	client, err := ContextClient(ctx, other.URL, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.CloseIdleConnections()
+	if res, err := client.Get(other.URL); err == nil {
+		res.Body.Close()
+		t.Fatal("scoped context applied trust to another origin")
 	}
 }
 

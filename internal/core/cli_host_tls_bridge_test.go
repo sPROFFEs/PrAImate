@@ -302,3 +302,50 @@ func TestCLIHostTLSBridgeRejectsMalformedLaunchConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIHostTLSBridgeValidatesLocalProvidersWithoutSavedTrust(t *testing.T) {
+	ctx := context.Background()
+	c := nativeTestCore(t)
+	var requests atomic.Int32
+	backend := missingIssuerServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	request := func(endpoint string, headers http.Header) (int, string) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"/models", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header = headers
+		res, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		raw, err := io.ReadAll(res.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.StatusCode, string(raw)
+	}
+	for _, cli := range []string{"praimate-code", "opencode"} {
+		cfg := &EffectiveExecutionConfig{CLI: cli, Cwd: t.TempDir(), Local: &ChatLocalEndpoint{Endpoint: backend.URL}}
+		if err := c.prepareCLIHostTLS(ctx, cfg); err != nil {
+			t.Fatal(err)
+		}
+		endpoint, headers := bridgeProvider(t, cfg)
+		if !strings.HasPrefix(endpoint, "http://127.0.0.1:") || headers.Get(cliTLSHeader) == "" {
+			t.Fatalf("%s did not use PrAImate's verifier", cli)
+		}
+		if cfg.Env["PRAIMATE_HOST_TLS"] != "{}" || cfg.Env["NODE_EXTRA_CA_CERTS"] != "" {
+			t.Fatalf("%s automatically enrolled a certificate", cli)
+		}
+		if status, detail := request(endpoint, headers); status != http.StatusBadGateway || !strings.Contains(detail, "certificate signed by unknown authority") {
+			t.Fatalf("%s returned %d: %s", cli, status, detail)
+		}
+	}
+	if requests.Load() != 0 {
+		t.Fatal("bridge sent an HTTP request before verifying the upstream")
+	}
+}

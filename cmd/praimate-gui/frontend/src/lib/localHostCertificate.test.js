@@ -43,3 +43,38 @@ test('confirmation includes the CA fingerprints and persists the entire inspecte
   await probeWithCertificateException({endpoint:'https://local.example',probe:async()=>{if(++attempts===1)throw tlsError;return []},inspect:async()=>chain,confirm:async options=>{assert.match(options.message,/issuing-ca-sha256/);return true},trust:async(_,material)=>{saved=material}})
   assert.equal(saved,chain.trust)
 })
+
+test('issuer errors from CLI runtimes use the existing explicit trust flow', async () => {
+  for (const error of [
+    'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+    new Error('unable to get issuer certificate'),
+    'unable to verify the first certificate',
+    new TypeError('fetch failed', { cause: Object.assign(new Error('TLS failure'), { code: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' }) })
+  ]) {
+    let attempts = 0
+    let saved = false
+    const result = await probeWithCertificateException({
+      endpoint: 'https://local.example',
+      probe: async () => { if (++attempts === 1) throw error; return ['model'] },
+      inspect: async () => certificate,
+      confirm: async () => true,
+      trust: async () => { saved = true }
+    })
+    assert.equal(saved, true)
+    assert.deepEqual(result, { models: ['model'], trusted: true })
+  }
+})
+
+test('hostname, expiry and handshake errors do not offer a trust exception', async () => {
+  for (const message of [
+    'tls: failed to verify certificate: x509: certificate is valid for other.example, not local.example',
+    'tls: failed to verify certificate: x509: certificate has expired or is not yet valid',
+    'remote error: tls: handshake failure'
+  ]) {
+    await assert.rejects(probeWithCertificateException({
+      endpoint: 'https://local.example',
+      probe: async () => { throw new Error(message) },
+      inspect: () => assert.fail('inspected an invalid certificate')
+    }), { message })
+  }
+})
