@@ -21,7 +21,7 @@ param(
         "windows-amd64",
         "windows-arm64"
     ),
-    [string] $Version = "1.3.11",
+    [string] $Version = "1.3.12",
     [string] $LdFlags = "-s -w",
     [switch] $NoArchive
 )

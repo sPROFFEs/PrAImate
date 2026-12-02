@@ -49,7 +49,7 @@ installers and updates accept such a release only when it contains Server archiv
 a newer Desktop-only release cannot replace Server. Legacy `server-v*` releases
 remain supported and standalone Server publication stays a prerelease. Shared
 standalone tools are published once. The
-[1.3.11 combined release](https://github.com/sPROFFEs/PrAImate/releases/tag/v1.3.11)
+[1.3.12 combined release](https://github.com/sPROFFEs/PrAImate/releases/tag/v1.3.12)
 is published with Server archives for all five release platforms and the Android APK.
 
 Both editions use the existing profile location. Use `PRAIMATE_HOME` for separate
@@ -239,9 +239,15 @@ helper code are validated in tests/builds; native authorization dialogs and full
 reboot behavior still require validation on each target OS. Automated tests do
 not install or enable persistent services on the host.
 
-A server update replaces its binaries but leaves active jobs running. Restart
-explicitly afterwards. It never launches a duplicate owner or tries to replay a
-database password from consumed stdin. Desktop update/restart behavior is unchanged.
+A Server update replaces its binaries while active jobs continue. **Settings →
+Updates** shows the running version, executable path and any pending restart.
+When its active work finishes, use **Restart server** for a supervised Server, or
+restart a foreground Server from its console. The local Server desktop app can
+browse the host filesystem and detach windows while connected to that service.
+
+On machines with Desktop and Server installed separately, check the executable
+path before updating. For the maintenance CLI, invoke the `praimate` binary in
+the intended installation directory. Each installation keeps its own edition.
 
 ## API contract (protocol 2)
 

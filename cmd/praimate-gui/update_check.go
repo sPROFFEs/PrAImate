@@ -27,11 +27,13 @@ func (a *App) CheckUpdate() (*UpdateInfo, error) {
 	if err != nil {
 		return nil, err
 	}
+	executable, _ := os.Executable()
 	return &UpdateInfo{
-		Current:   version.Current,
-		Latest:    rel.TagName,
-		HasUpdate: updater.IsNewer(rel.TagName, version.Current),
-		URL:       rel.HTMLURL,
+		InstallPath: executable,
+		Current:     version.Current,
+		Latest:      rel.TagName,
+		HasUpdate:   updater.IsNewer(rel.TagName, version.Current),
+		URL:         rel.HTMLURL,
 	}, nil
 }
 

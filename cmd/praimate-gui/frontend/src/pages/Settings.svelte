@@ -432,9 +432,10 @@
             {versionLabel(updateInfo.current)} — up to date
           {/if}
         {:else}
-          Check for a newer release from GitHub or Gitea mirror.
+          Check GitHub for a newer release for this edition.
         {/if}
       </div>
+      {#if updateInfo?.installPath}<div class="card-sub mono" title="Executable path">{updateInfo.installPath}</div>{/if}
     </div>
     {#if updateInfo?.hasUpdate}
       <button class="btn primary" on:click={applyUpdate} disabled={updatingApp}>
