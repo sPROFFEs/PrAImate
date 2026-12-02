@@ -9,7 +9,7 @@ function base64Bytes(text) { return Uint8Array.from(atob(text || ''), char => ch
 export async function installRemoteBridge(token, options = {}) {
   const listeners = new Map(), hashes = new Map()
   const notify = (name, payload) => { for (const callback of [...(listeners.get(name) || [])]) callback(payload) }
-  const editor = new URLSearchParams(location.hash.replace(/^#/, ''))
+  const editor = new URLSearchParams(options.route || location.hash.replace(/^#/, ''))
   let workspace = editor.get('workspace') || ''
   const client = new RemoteClient({ baseURL: options.baseURL || location.origin, token, ...(options.fetchImpl ? {fetchImpl:options.fetchImpl} : {}),
     onConnection(connected, error) { notify('praimate:remote-connection', { connected, error }) },
@@ -26,6 +26,8 @@ export async function installRemoteBridge(token, options = {}) {
   })
   const status = await client.connect()
   const terminal = remoteTerminal(client, warning => notify('praimate:remote-warning', warning))
+  const native = window.praimateManagedHost?.native
+  const openNative = native?.OpenManagedWindow ? route => native.OpenManagedWindow(new URLSearchParams(route).toString()) : null
   const studio = remoteStudio(client, (...args) => window.open(...args), client.baseURL, status.version, next => {
     if (!workspace || workspace === next) return
     workspace = next
@@ -33,20 +35,29 @@ export async function installRemoteBridge(token, options = {}) {
     editor.set('workspace', next)
     history.replaceState(null, '', `#${editor}`)
     client.call('files.watch', [workspace]).catch(error => notify('praimate:remote-warning', {message:error.message}))
-  })
+  }, openNative)
   if (workspace) client.call('files.watch',[workspace]).catch(()=>{})
-  const pickServerFolder = async () => {
-    if(window.praimateMobile){
-      const {default:Picker}=await import('./ServerFolderPicker.svelte')
-      const about=await client.call('api.About',[])
-      return new Promise(resolve=>{
-        const host=document.createElement('div');document.body.appendChild(host)
-        const picker=new Picker({target:host,props:{client,initial:sessionStorage.getItem('praimate.remote.folder')||(about.os==='windows'?'C:/':'/'),done:path=>{if(path)sessionStorage.setItem('praimate.remote.folder',path);picker.$destroy();host.remove();resolve(path)}}})
-      })
+  async function pickServerFolder(project = false) {
+    if (native) {
+      const path = await (project ? native.PickProjectFolder() : native.PickFolder())
+      return path ? client.call('projects.validate', [path]) : ''
     }
-    const path = window.prompt('Server folder', sessionStorage.getItem('praimate.remote.folder') || '/')
-    if (!path) return ''
-    const valid = await client.call('projects.validate', [path]); sessionStorage.setItem('praimate.remote.folder', valid); return valid
+    const { default: Picker } = await import('./ServerFolderPicker.svelte')
+    const about = await client.call('api.About', [])
+    return new Promise(resolve => {
+      const host = document.createElement('div')
+      document.body.appendChild(host)
+      const picker = new Picker({ target: host, props: {
+        client,
+        initial: sessionStorage.getItem('praimate.remote.folder') || (about.os === 'windows' ? 'C:/' : '/'),
+        done(path) {
+          if (path) sessionStorage.setItem('praimate.remote.folder', path)
+          picker.$destroy()
+          host.remove()
+          resolve(path)
+        },
+      } })
+    })
   }
   async function upload(multiple = false, accept = '') {
     if (window.praimateMobile) return window.praimateMobile.upload(multiple, accept)
@@ -78,12 +89,16 @@ export async function installRemoteBridge(token, options = {}) {
     DetachedMode: () => ({ active: false }), DetachedWindows: () => [], DetachedSessionActive: () => false, DetachedRendererReady: () => true,
     DetachedChatConfig: () => null,
     DetachSession: async (kind, id) => {
-      const route = kind === 'workers' ? {page:'workers',worker:id} : kind === 'terminal' ? {page:'code',terminal:id} : {page:'chats',chat:id}
-      if (kind === 'studio') { const chats=await client.call('api.ListChats',[]); const chat=chats.find(item=>item.ID===id); if (!chat) throw new Error('Conversation not found'); return openEditor(chat.WorkspacePath,id) }
-      const target=window.open(`${client.baseURL}/#${new URLSearchParams(route)}`,'_blank');if(!target)throw new Error('Allow pop-up windows to open this session');return id
+      if (kind === 'studio') return studio.openChat(id)
+      const route = kind === 'workers' ? { page: 'workers', worker: id } : kind === 'terminal' ? { page: 'code', terminal: id } : { page: 'chats', chat: id }
+      if (openNative) {
+        if (kind === 'terminal') await client.call('terminals.claim', [id, false])
+        await openNative(route)
+      } else if (!window.open(`${client.baseURL}/#${new URLSearchParams(route)}`, '_blank')) throw new Error('Allow pop-up windows to open this session in your browser')
+      return id
     },
     EditorMode: () => ({ active: !!workspace, folder: workspace, chatId: editor.get('chat') || '' }),
-    PickFolder: pickServerFolder, PickProjectFolder: pickServerFolder,
+    PickFolder: pickServerFolder, PickProjectFolder: () => pickServerFolder(true),
     PickSkillSourceV2: async kind => kind === 'directory' ? pickServerFolder() : (await upload(false, '.zip'))[0]?.path || '',
     PickSkillZipFile: async () => (await upload(false, '.zip'))[0]?.path || '',
     PickChatAttachments: () => upload(true),
@@ -128,7 +143,14 @@ export async function installRemoteBridge(token, options = {}) {
   window.addEventListener('praimate:app-ready',async()=>{
     try {
       const stores=await import('./stores.js')
-      await restoreRemoteRoute(`#${editor}`,stores,()=>client.call('api.ListTerminalSessions',[]))
+      await restoreRemoteRoute(`#${editor}`, stores, async () => {
+        const sessions = await client.call('api.ListTerminalSessions', [])
+        const id = editor.get('terminal')
+        if (native && options.route && sessions?.some(session => session.id === id)) {
+          await client.call('terminals.claim', [id, true]).catch(error => notify('praimate:remote-warning', { message: error.message, terminal: id }))
+        }
+        return sessions
+      })
     } catch(error) { notify('praimate:remote-warning',{message:error.message}) }
     finally { window.dispatchEvent(new Event('praimate:route-ready')) }
   },{once:true})

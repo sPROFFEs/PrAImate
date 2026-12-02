@@ -54,3 +54,15 @@ test('changing a Studio folder updates document scope only after a successful sa
   await assert.rejects(studio.saveConfig(...settings), /Save failed/)
   assert.deepEqual(changed, ['/srv/next'])
 })
+
+test('browser reserves the Studio window before awaiting the chat lookup', async () => {
+  const calls = []
+  const tab = { close() {} }
+  const studio = remoteStudio({ async call(method) {
+    calls.push(method)
+    return method === 'api.ListChats' ? [{ ID: 'fixture', WorkspacePath: '/srv/work' }] : '/srv/work'
+  }}, () => { calls.push('popup'); return tab }, 'https://server.example', 'fixture')
+  assert.equal(await studio.openChat('fixture'), 'fixture')
+  assert.deepEqual(calls, ['popup', 'api.ListChats', 'projects.validate'])
+  assert.match(tab.location, /workspace=.*&chat=fixture/)
+})

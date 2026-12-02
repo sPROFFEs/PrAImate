@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -83,45 +84,37 @@ func FetchLatest() (*Release, error) {
 			if resp.StatusCode == 200 {
 				if version.Edition == "server" {
 					var releases []Release
-					if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&releases); err != nil {
-						return nil, fmt.Errorf("decode server releases: %w", err)
-					}
-					var latest *Release
-					for i := range releases {
-						r := &releases[i]
-						serverRelease := strings.HasPrefix(r.TagName, "server-v")
-						if strings.HasPrefix(r.TagName, "v") {
-							for _, asset := range r.Assets {
-								if strings.HasPrefix(asset.Name, "praimate-server-") && (strings.HasSuffix(asset.Name, ".tar.gz") || strings.HasSuffix(asset.Name, ".zip")) {
-									serverRelease = true
-									break
-								}
+					if json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&releases) == nil {
+						var latest *Release
+						for i := range releases {
+							r := &releases[i]
+							legacyServer := strings.HasPrefix(r.TagName, "server-v")
+							if r.Draft || !legacyServer && (r.Prerelease || !strings.HasPrefix(r.TagName, "v")) {
+								continue
+							}
+							if _, err := AssetForHost(r); err == nil && (latest == nil || IsNewer(r.TagName, latest.TagName)) {
+								latest = r
 							}
 						}
-						if !r.Draft && serverRelease &&
-							(latest == nil || IsNewer(r.TagName, latest.TagName)) {
-							latest = r
+						if latest != nil {
+							return latest, nil
 						}
 					}
-					if latest == nil {
-						return nil, errors.New("no published PrAImate server release found; desktop releases cannot update this edition")
+				} else {
+					var rel Release
+					if jerr := json.NewDecoder(resp.Body).Decode(&rel); jerr == nil && strings.HasPrefix(rel.TagName, "v") && !rel.Draft && !rel.Prerelease {
+						return &rel, nil
 					}
-					return latest, nil
-				}
-				var rel Release
-				if jerr := json.NewDecoder(resp.Body).Decode(&rel); jerr == nil && strings.HasPrefix(rel.TagName, "v") && !rel.Draft && !rel.Prerelease {
-					return &rel, nil
 				}
 			}
 		}
 	}
-	if version.Edition == "server" {
-		return nil, errors.New("unable to query PrAImate server releases; refusing desktop channel fallback")
-	}
-
-	// Fall back to web redirect on /releases/latest (immune to GitHub API rate limits / 403 Forbidden)
-	if fallbackRel, ferr := fetchLatestWebFallback(); ferr == nil && fallbackRel != nil {
+	// The web redirect also works when GitHub's unauthenticated API quota
+	// is exhausted. Server must still verify that its own bundle exists.
+	if fallbackRel, ferr := fetchLatestWebFallback(); ferr == nil {
 		return fallbackRel, nil
+	} else if version.Edition == "server" {
+		return nil, fmt.Errorf("unable to resolve a PrAImate Server release for this installation: %w", ferr)
 	}
 
 	if err != nil {
@@ -131,39 +124,44 @@ func FetchLatest() (*Release, error) {
 }
 
 func fetchLatestWebFallback() (*Release, error) {
-	client := &http.Client{
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-		Timeout: 15 * time.Second,
-	}
+	client := *httpClient
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	client.Timeout = 15 * time.Second
 	resp, err := client.Get(version.RepoURL + "/releases/latest")
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	loc := resp.Header.Get("Location")
-	if loc == "" {
-		return nil, errors.New("no redirect location returned")
+	location, err := resp.Location()
+	if err != nil || resp.StatusCode < 300 || resp.StatusCode >= 400 {
+		return nil, errors.New("GitHub did not redirect to a published release")
 	}
-	idx := strings.LastIndex(loc, "/tag/")
-	if idx == -1 {
-		return nil, errors.New("invalid release redirect URL")
+	prefix := "/" + version.Repo + "/releases/tag/"
+	if location.Scheme != "https" || location.Host != "github.com" ||
+		!strings.HasPrefix(strings.ToLower(location.Path), strings.ToLower(prefix)) {
+		return nil, errors.New("invalid GitHub release redirect")
 	}
-	tag := strings.TrimSpace(loc[idx+len("/tag/"):])
-	if tag == "" {
-		return nil, errors.New("empty tag in release redirect")
-	}
-	if !strings.HasPrefix(tag, "v") {
-		return nil, errors.New("latest release does not belong to the desktop channel")
+	tag := strings.TrimPrefix(location.Path[len(prefix):], "/")
+	if !strings.HasPrefix(tag, "v") || strings.ContainsAny(tag, "/?#") {
+		return nil, errors.New("latest release is not a combined or desktop version tag")
 	}
 	triplet := runtime.GOOS + "-" + runtime.GOARCH
 	ext := ".tar.gz"
 	if runtime.GOOS == "windows" {
 		ext = ".zip"
 	}
-	assetName := fmt.Sprintf("praimate-%s%s", triplet, ext)
-	downloadURL := fmt.Sprintf("%s/releases/download/%s/%s", version.RepoURL, tag, assetName)
+	assetName := fmt.Sprintf("%s-%s%s", version.AssetPrefix, triplet, ext)
+	downloadURL := fmt.Sprintf("%s/releases/download/%s/%s", version.RepoURL, url.PathEscape(tag), assetName)
+	if version.Edition == "server" {
+		asset, err := client.Head(downloadURL)
+		if err != nil {
+			return nil, err
+		}
+		asset.Body.Close()
+		if asset.StatusCode != http.StatusOK && (asset.StatusCode < 300 || asset.StatusCode >= 400 || asset.Header.Get("Location") == "") {
+			return nil, fmt.Errorf("no Server archive %s for %s (HTTP %d)", assetName, tag, asset.StatusCode)
+		}
+	}
 
 	return &Release{
 		TagName:          tag,

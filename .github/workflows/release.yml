@@ -169,7 +169,7 @@ jobs:
       - name: Verify Server lifecycle on Linux
         if: runner.os == 'Linux'
         working-directory: cmd/praimate-gui
-        run: go test -tags desktop,production,webkit2_41,server -run 'TestListCLI|TestManaged|TestHeadlessManaged|TestServerListener|TestServerStartup|TestRemoteClientsCannotRegister' .
+        run: go test -tags desktop,production,webkit2_41,server -run 'TestListCLI|TestManaged|TestHeadlessManaged|TestServerListener|TestServerStartup|TestRemoteClientsCannotRegister|TestServerUpdate|TestDetectsReplacedService' .
 
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4

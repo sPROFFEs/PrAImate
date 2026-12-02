@@ -5,6 +5,7 @@
   import AssistantSettings from '../lib/AssistantSettings.svelte'
   import { canConfigureServer } from '../lib/editionNavigation.js'
   import { focusDialog } from '../lib/focusDialog.js'
+  import { appUpdateStatus, checkAppUpdate, installAppUpdate, restartUpdatedServer } from '../lib/appUpdates.js'
   import { showToast, appEdition, activePage } from '../lib/stores.js'
   import {
     ACCENT_PRESETS,
@@ -21,14 +22,14 @@
   ]
 
   // Update check (Settings parity with `praimate -update`'s probe).
-  let updateInfo = null
+  $: updateInfo = $appUpdateStatus
   let checkingUpdate = false
   let updatingApp = false
-  let updateNotice = ''
   async function checkUpdate() {
     checkingUpdate = true
     try {
-      updateInfo = await api.checkUpdate()
+      error = ''
+      await checkAppUpdate()
     } catch (e) {
       error = String(e)
     } finally {
@@ -40,10 +41,11 @@
     updatingApp = true
     error = ''
     try {
-      await api.performUpdate()
-      if (updateInfo?.edition === 'server') { updateNotice='Update installed. Restart the server after your running tasks finish.'; updatingApp=false }
+      if (updateInfo?.restartRequired) await restartUpdatedServer(updateInfo)
+      else await installAppUpdate(updateInfo)
     } catch (e) {
       error = String(e)
+    } finally {
       updatingApp = false
     }
   }
@@ -429,24 +431,29 @@
 <AssistantSettings />
 
 <h1 style="font-size:16px">Updates</h1>
-{#if updateNotice}<p class="subtitle" role="status">{updateNotice}</p>{/if}
 <div class="card">
   <div class="row">
     <div class="grow">
       <div class="card-title">PrAImate version</div>
       <div class="card-sub">
         {#if updateInfo}
-          {#if updateInfo.hasUpdate}
+          {#if updateInfo.restartRequired}
+            Running {versionLabel(updateInfo.current)}. {updateInfo.installed ? `Server ${versionLabel(updateInfo.installed)} installed.` : 'A replacement is installed on disk.'}
+            {updateInfo.restartRequested ? 'Server restart requested.' : 'Restart Server to activate the update.'}
+          {:else if updateInfo.hasUpdate}
             {versionLabel(updateInfo.current)} → <strong>{versionLabel(updateInfo.latest)} available</strong> — you can update automatically or download from <span class="mono">{updateInfo.url}</span>
           {:else}
             {versionLabel(updateInfo.current)} — up to date
           {/if}
         {:else}
-          Check for a newer release from GitHub or Gitea mirror.
+          Check GitHub for a newer release for this edition.
         {/if}
       </div>
+      {#if updateInfo?.installPath}<div class="card-sub mono" title="Executable path">{updateInfo.installPath}</div>{/if}
     </div>
-    {#if updateInfo?.hasUpdate}
+    {#if updateInfo?.restartRequired && updateInfo.canRestart && !updateInfo.restartRequested}
+      <button class="btn primary" on:click={applyUpdate} disabled={updatingApp}>Restart server</button>
+    {:else if updateInfo?.hasUpdate}
       <button class="btn primary" on:click={applyUpdate} disabled={updatingApp}>
         {updateInfo?.edition === 'server' ? (updatingApp ? 'Installing update…' : 'Install server update') : (updatingApp ? 'Updating & restarting…' : 'Update & restart')}
       </button>

@@ -3,6 +3,7 @@
   import { isWorkerRun } from './lib/workerActivity.js'
   import { onMount, onDestroy } from 'svelte'
   import { api, onApproval } from './lib/api.js'
+  import { appUpdateStatus, checkAppUpdate, installAppUpdate, restartUpdatedServer } from './lib/appUpdates.js'
   import { activePage, appEdition, pageRevision, prefetchCLIs, agentStudio, openChatId, openWorkerId, pendingTerm } from './lib/stores.js'
   import { visibleNavigation } from './lib/editionNavigation.js'
   import { assistantCodePayload } from './lib/codeReopen.js'
@@ -191,19 +192,20 @@
   let privacyNotice = null
   let databaseLock = null
   let closeBlocked = null
-  let availableUpdate = null
   let updatingApp = false
   let updateError = ''
-  let updateNotice = ''
+  let dismissedUpdate = null
+  $: availableUpdate = $appUpdateStatus !== dismissedUpdate && ($appUpdateStatus?.hasUpdate || $appUpdateStatus?.restartRequired) ? $appUpdateStatus : null
 
   async function applyUpdate() {
     updatingApp = true
     updateError = ''
     try {
-      await api.performUpdate()
-      if (availableUpdate?.edition === 'server') { updateNotice='Server update installed. Restart it after your running tasks finish.'; availableUpdate=null; updatingApp=false }
+      if (availableUpdate?.restartRequired) await restartUpdatedServer(availableUpdate)
+      else await installAppUpdate(availableUpdate)
     } catch (e) {
       updateError = String(e)
+    } finally {
       updatingApp = false
     }
   }
@@ -237,13 +239,7 @@
     // main app window (skip in editor/setup modes).
     if (editorMode && !editorMode.active && !firstRun?.needed) {
       prefetchCLIs()
-      api.checkUpdate()
-        .then((info) => {
-          if (info && info.hasUpdate) {
-            availableUpdate = info
-          }
-        })
-        .catch(() => {})
+      checkAppUpdate().catch(() => {})
     }
     if (window.praimateRemote) window.dispatchEvent(new Event('praimate:app-ready'))
   }
@@ -305,6 +301,9 @@
           try { const activity = await api.remoteActivity(); workerApprovals = activity.approvals.filter(request => isWorkerRun(request.chatId) || request.chatId?.startsWith('assistant-')) } catch {}
         }
         cleanup.push(window.runtime.EventsOn('praimate:remote-resync', restoreApprovals))
+        cleanup.push(window.runtime.EventsOn('praimate:remote-resync', () => {
+          if ($appUpdateStatus?.restartRequested) checkAppUpdate().catch(() => {})
+        }))
         restoreApprovals()
       }
       cleanup.push(window.runtime.EventsOn('praimate:approval-resolved', request => { workerApprovals = workerApprovals.filter(item => item.id !== request.id) }))
@@ -449,19 +448,26 @@
   </nav>
 
   <main class="main" data-page={$activePage} bind:this={mainContent}>
-    {#if updateNotice}<div class="update-banner" role="status"><span>{updateNotice}</span><button class="btn sm" on:click={()=>updateNotice=''}>Dismiss</button></div>{/if}
     {#if availableUpdate}
       <div class="update-banner" role="alert">
         <div class="update-copy">
           <span class="update-tag">UPDATE</span>
-          <span>PrAImate <strong>{versionLabel(availableUpdate.latest)}</strong> available (currently {versionLabel(availableUpdate.current)})</span>
+          {#if availableUpdate.restartRequired}
+            <span>{availableUpdate.restartRequested ? 'Server restart requested.' : (availableUpdate.installed ? `Server ${versionLabel(availableUpdate.installed)} installed.` : 'Server update installed.')} {availableUpdate.restartRequested ? '' : 'Restart Server to activate it.'}</span>
+          {:else}
+            <span>PrAImate <strong>{versionLabel(availableUpdate.latest)}</strong> available (currently {versionLabel(availableUpdate.current)})</span>
+          {/if}
         </div>
         <div class="update-actions">
           {#if updateError}<span class="update-err">{updateError}</span>{/if}
-          <button class="btn sm primary" type="button" on:click={applyUpdate} disabled={updatingApp}>
-            {availableUpdate?.edition === 'server' ? (updatingApp ? 'Installing update…' : 'Install server update') : (updatingApp ? 'Updating & restarting…' : 'Update & restart')}
-          </button>
-          <button class="btn sm" type="button" aria-label="Dismiss update" on:click={() => (availableUpdate = null)} disabled={updatingApp}>
+          {#if availableUpdate.restartRequired && availableUpdate.canRestart && !availableUpdate.restartRequested}
+            <button class="btn sm primary" type="button" on:click={applyUpdate} disabled={updatingApp}>Restart server</button>
+          {:else if availableUpdate.hasUpdate}
+            <button class="btn sm primary" type="button" on:click={applyUpdate} disabled={updatingApp}>
+              {availableUpdate.edition === 'server' ? (updatingApp ? 'Installing update…' : 'Install server update') : (updatingApp ? 'Updating & restarting…' : 'Update & restart')}
+            </button>
+          {/if}
+          <button class="btn sm" type="button" aria-label="Dismiss update" on:click={() => (dismissedUpdate = availableUpdate)} disabled={updatingApp}>
             ✕
           </button>
         </div>

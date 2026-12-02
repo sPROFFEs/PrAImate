@@ -48,6 +48,8 @@ type App struct {
 	emit             func(context.Context, string, ...any)
 	unlockMu         sync.Mutex
 	backupRestoreMu  sync.Mutex
+	updateMu         sync.Mutex
+	installedUpdate  string // guarded by updateMu
 	backupRestoreDir string
 	backupRestoreErr error
 

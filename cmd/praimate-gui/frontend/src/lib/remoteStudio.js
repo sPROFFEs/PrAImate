@@ -1,23 +1,38 @@
 // The web client owns its windows; the server prepares persistent project/chat
 // state without requiring or launching a native editor on the host.
-export function remoteStudio(client, openWindow, origin, version, workspaceChanged = () => {}) {
-  async function open(folder, chatId = '', config = null) {
-    const target = openWindow('about:blank', '_blank')
-    if (!target) throw new Error('Allow pop-up windows to open the project editor')
+export function remoteStudio(client, openWindow, origin, version, workspaceChanged = () => {}, openNative = null) {
+  async function openRoute(prepare) {
+    const target = openNative ? null : openWindow('about:blank', '_blank')
+    if (!openNative && !target) throw new Error('Allow pop-up windows to open the project editor')
     try {
-      let workspace
+      const route = await prepare()
+      if (openNative) await openNative(route)
+      else target.location = `${origin}/#${new URLSearchParams(route)}`
+      return route.chat || route.workspace
+    } catch (error) {
+      target?.close()
+      throw error
+    }
+  }
+
+  function open(folder, chatId = '', config = null) {
+    return openRoute(async () => {
       if (!chatId && config) {
         const result = await client.call('projects.prepare', [folder, config.agent || '', config.cli || 'claude', config.model || '', config.tools ?? 'edits', config.localEndpoint || '', config.localModel || ''])
-        workspace = result.workspace
-        chatId = result.chatId
-      } else workspace = await client.call('projects.validate', [folder])
-      target.location = `${origin}/#${new URLSearchParams({workspace, chat:chatId})}`
-      return chatId || workspace
-    } catch (error) { target.close(); throw error }
+        return { workspace: result.workspace, chat: result.chatId }
+      }
+      return { workspace: await client.call('projects.validate', [folder]), chat: chatId }
+    })
   }
   return {
     open,
-    status: () => ({state:'installed',remote:true,binaryPath:'Browser editor',version,backendRunning:true}),
+    openChat: id => openRoute(async () => {
+      const chats = await client.call('api.ListChats', [])
+      const chat = chats.find(item => item.ID === id)
+      if (!chat) throw new Error('Conversation not found')
+      return { workspace: await client.call('projects.validate', [chat.WorkspacePath]), chat: id }
+    }),
+    status: () => ({state:'installed',remote:true,binaryPath:openNative ? 'Server editor' : 'Browser editor',version,backendRunning:true}),
     openProject: (folder, cli, model, agent, tools) => open(folder, '', {cli,model,agent,tools}),
     openEditor: (folder, agent, cli, model, chatId, localEndpoint, ignoredKey, localModel) => open(folder, chatId, {agent,cli,model,localEndpoint,localModel}),
     async saveConfig(...args) {

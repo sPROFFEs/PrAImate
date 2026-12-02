@@ -27,6 +27,7 @@ import (
 type ManagedConnectionInfo struct {
 	Active bool   `json:"active"`
 	Origin string `json:"origin,omitempty"`
+	Route  string `json:"route,omitempty"`
 }
 type managedRequest struct {
 	cancel context.CancelFunc
@@ -43,7 +44,9 @@ func (e *editionServices) connectManaged(a *App) bool {
 		return false
 	}
 	_, err := serverboot.LoadSession(a.dbPath)
-	if err == nil {
+	// A detached managed renderer must never take ownership of the database,
+	// even if the service stops while that window is starting.
+	if err == nil || os.Getenv(managedWindowRouteEnv) != "" {
 		e.mu.Lock()
 		e.clientMode = true
 		e.mu.Unlock()
@@ -104,6 +107,9 @@ func (a *App) ManagedServerConnection() (ManagedConnectionInfo, error) {
 	}
 	s, err := serverboot.LoadSession(a.dbPath)
 	if errors.Is(err, os.ErrNotExist) {
+		if os.Getenv(managedWindowRouteEnv) != "" {
+			return ManagedConnectionInfo{}, errors.New("The background Server is unavailable. Reconnect after it starts.")
+		}
 		if strings.Contains(a.initErr, remote.ErrProfileOwned.Error()) {
 			a.edition.mu.Lock()
 			a.edition.clientMode = true
@@ -140,14 +146,21 @@ func (a *App) ManagedServerConnection() (ManagedConnectionInfo, error) {
 	a.edition.mu.Lock()
 	a.edition.clientMode = true
 	a.edition.mu.Unlock()
-	return ManagedConnectionInfo{Active: true, Origin: s.Origin}, nil
+	route := os.Getenv(managedWindowRouteEnv)
+	if route != "" {
+		route, err = managedWindowRoute(route)
+		if err != nil {
+			return ManagedConnectionInfo{}, err
+		}
+	}
+	return ManagedConnectionInfo{Active: true, Origin: s.Origin, Route: route}, nil
 }
 
 // Explicit recovery after a failed or stopped supervisor. Taking the profile
 // lease first prevents deleting a session that still belongs to a live server.
 func (a *App) UseForegroundServer() error {
-	if a.headless || a.detachedClient != nil {
-		return errors.New("Foreground recovery is available on the Server host")
+	if a.headless || a.detachedClient != nil || os.Getenv(managedWindowRouteEnv) != "" {
+		return errors.New("Open the main Server window to use foreground recovery")
 	}
 	owner, err := remote.LockProfile(a.dbPath)
 	if err != nil {

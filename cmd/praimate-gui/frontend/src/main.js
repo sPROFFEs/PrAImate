@@ -46,7 +46,7 @@ async function boot() {
       if (connection.active) {
         const { managedFetch } = await import('./lib/managedTransport.js')
         window.praimateManagedHost={native,runtime}
-        return await mount('native-owner', {baseURL:connection.origin,fetchImpl:managedFetch(native,runtime,connection.origin)})
+        return await mount('native-owner', {baseURL:connection.origin,route:connection.route,fetchImpl:managedFetch(native,runtime,connection.origin)})
       }
     } catch(error) {
       window.praimateRemote?.client.stop();delete window.praimateRemote;delete window.praimateManagedHost
