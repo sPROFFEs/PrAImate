@@ -15,10 +15,11 @@ import (
 
 // UpdateInfo is the check result for the GUI update notifications and Settings page.
 type UpdateInfo struct {
-	Current   string `json:"current"`
-	Latest    string `json:"latest"`
-	HasUpdate bool   `json:"hasUpdate"`
-	URL       string `json:"url"`
+	Current     string `json:"current"`
+	Latest      string `json:"latest"`
+	HasUpdate   bool   `json:"hasUpdate"`
+	URL         string `json:"url"`
+	InstallPath string `json:"installPath,omitempty"`
 }
 
 // CheckUpdate fetches the latest release and compares versions.
