@@ -487,8 +487,9 @@ uv. ScrapeGraphAI uses a managed Python 3.12 environment. gstack needs Git, Bash
 and Bun and uses upstream setup to install its skills into supported hosts.
 
 Install **REA** here (or use `praimate --install-tool rea` with an unlocked
-profile). The installer uses the official `rea-agents` package and requires a
-compatible Node.js runtime and npm. After verifying the stdio connection,
+profile). Each install or update resolves the latest stable `rea-agents`
+release from npm and checks it against your Node.js runtime before replacing
+any previous installation. After verifying the stdio connection,
 PrAImate adds **REA (local artifact analysis)** to **MCP**. Select it for a
 chat or agent, or use the existing enabled MCP selection when opening a new
 managed terminal. Reopen a terminal to reload its MCP configuration.

@@ -123,7 +123,7 @@
 </section>
 
 <style>
-  .dashboard { max-width:1400px; margin:0 auto; color:var(--text); padding-bottom:16px; }
+  .dashboard { max-width:clamp(1400px, 72vw, 1900px); margin:0 auto; color:var(--text); padding-bottom:16px; }
   .dashboard-heading,.toolbar,.overview-band,.privacy,.panel-heading,.ranking-title { display:flex; align-items:center; justify-content:space-between; gap:12px; }
   .dashboard-heading { margin:4px 0 26px; }
   .eyebrow { color:var(--text-dim); font-size:10px; font-weight:650; letter-spacing:1.6px; margin:0 0 5px; }

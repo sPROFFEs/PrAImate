@@ -149,6 +149,16 @@ try {
     await execute("[...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Show activity').click();")
   }
 
+  // Resize the same conversation without remounting it. On ultrawide
+  // displays the message column stays readable, and the composer stays visible
+  // when the viewport is reduced to the minimum desktop window size.
+  const composerVisible = "document.querySelector('.composer').getBoundingClientRect().bottom <= innerHeight + 1"
+  for (const [width, height] of [[760, 540], [3440, 1440], [1280, 820]]) {
+    await call('browsingContext.setViewport', { context, viewport: { width, height }, devicePixelRatio: 1 })
+    await until(`innerWidth === ${width} && innerHeight === ${height} && ${composerVisible}`)
+    assert.equal(await evaluate("document.querySelector('.chat-view').getBoundingClientRect().width <= Math.min(innerWidth, 1160)"), true)
+  }
+
   // Switch away mid-turn, then mount Chats again without choosing the chat.
   // A delayed history request exercises a delta racing with snapshot restore.
   await execute(`
@@ -196,6 +206,13 @@ try {
   await execute("document.querySelector('.thread details.activity-block summary').click();")
   await until("document.querySelector('.thread').innerText.includes('internal progress')")
   await screenshot('document-activity-expanded')
+  await call('browsingContext.setViewport', { context, viewport: { width: 760, height: 540 }, devicePixelRatio: 1 })
+  await until("innerWidth === 760 && document.querySelector('.editor-col').clientWidth > 300")
+  await call('browsingContext.setViewport', { context, viewport: { width: 3440, height: 1440 }, devicePixelRatio: 1 })
+  await until("innerWidth === 3440 && document.querySelector('.editor-col').clientWidth > 2300")
+  assert.equal(await evaluate("document.querySelector('.chatpane').clientWidth > 500"), true)
+  console.log('PASS: chat and Studio reflow when resized from a small desktop to ultrawide and back.')
+
   console.log('PASS: restored live chat after remount, deduplicated activity, guarded the composer, loaded the saved response, and collapsed Document activity.')
   console.log('PASS: both themes; Studio models, board, picker, live scroll, persisted run, Markdown, collapsed followups; GUI chat find across markup and hidden activity; review/merge actions.')
 } catch (error) {

@@ -2,17 +2,22 @@ package installer
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sync"
+	"time"
 )
 
-const reaVersion = "6.10.1"
-const reaPackage = "rea-agents@" + reaVersion
+const reaPackage = "rea-agents"
+const reaRegistry = "--registry=https://registry.npmjs.org"
+
+var reaStableVersion = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
 
 // REA's published families enforce this scope on both tools/list and tools/call.
 const reaMCPLauncher = `process.env.REA_MCP_TOOL_FAMILIES = 'artifact,managed,firmware,uefi,android,pcap,flutter'
@@ -25,9 +30,9 @@ var reaInstallMu sync.Mutex
 
 func reaMethod() Method {
 	return Method{
-		ID: "npm", Label: "Install REA " + reaVersion + " into PrAImate",
-		Command:       "npm install --ignore-scripts --engine-strict --registry=https://registry.npmjs.org " + reaPackage,
-		ManagedPrefix: string(ToolREA), ManagedPrefixPkg: reaPackage,
+		ID: "npm", Label: "Install the latest stable REA into PrAImate",
+		Command:       "npm install --ignore-scripts --engine-strict " + reaRegistry + " " + reaPackage + "@latest",
+		ManagedPrefix: string(ToolREA), ManagedPrefixPkg: reaPackage + "@latest",
 		Recommended: true, Prereqs: []string{"node", "npm"},
 	}
 }
@@ -83,6 +88,29 @@ func detectREA(ctx context.Context, tool *Tool) {
 	tool.Binary, tool.Available = reaCLI(dir), true
 }
 
+// Resolve the official stable channel immediately before installation, then
+// use the exact version for the staged install and the CLI verification.
+func latestREAVersion(ctx context.Context, dir, npm string, npmArgs []string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	args := append(npmArgs, "view", reaPackage+"@latest", "version", "--json", "--prefer-online", reaRegistry)
+	cmd := exec.CommandContext(ctx, npm, args...)
+	hideConsole(cmd)
+	cmd.Dir = dir
+	data, err := cmd.Output()
+	if err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		return "", fmt.Errorf("resolve the latest stable REA from npm: %w", err)
+	}
+	var version string
+	if json.Unmarshal(data, &version) != nil || !reaStableVersion.MatchString(version) {
+		return "", fmt.Errorf("npm did not return a stable REA version")
+	}
+	return version, nil
+}
+
 func installREA(ctx context.Context, stdout, stderr io.Writer) error {
 	reaInstallMu.Lock()
 	defer reaInstallMu.Unlock()
@@ -111,8 +139,7 @@ func installREA(ctx context.Context, stdout, stderr io.Writer) error {
 	if err := os.Mkdir(candidate, 0700); err != nil {
 		return err
 	}
-	args := []string{"install", "--global=false", "--ignore-scripts", "--engine-strict", "--no-audit", "--no-fund",
-		"--registry=https://registry.npmjs.org", "--prefix", candidate, "--save-exact", reaPackage}
+	var npmArgs []string
 	if runtime.GOOS == "windows" {
 		// Launch npm's JS entry point via node so paths are never parsed by cmd.exe.
 		npmScript := filepath.Join(filepath.Dir(npm), "node_modules", "npm", "bin", "npm-cli.js")
@@ -122,8 +149,15 @@ func installREA(ctx context.Context, stdout, stderr io.Writer) error {
 		if !fileExists(npmScript) {
 			return fmt.Errorf("could not locate npm-cli.js next to the Node.js installation")
 		}
-		npm, args = node, append([]string{npmScript}, args...)
+		npm, npmArgs = node, []string{npmScript}
 	}
+	fmt.Fprintln(stdout, "Checking npm for the latest stable REA…")
+	expected, err := latestREAVersion(ctx, candidate, npm, npmArgs)
+	if err != nil {
+		return err
+	}
+	args := append(npmArgs, "install", "--global=false", "--ignore-scripts", "--engine-strict", "--no-audit", "--no-fund",
+		reaRegistry, "--prefix", candidate, "--save-exact", reaPackage+"@"+expected)
 	if err := runToolCommand(ctx, stdout, stderr, candidate, nil, npm, args...); err != nil {
 		return err
 	}
@@ -131,8 +165,8 @@ func installREA(ctx context.Context, stdout, stderr io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("verify installed REA: %w", err)
 	}
-	if version != reaVersion {
-		return fmt.Errorf("verify installed REA: expected %s, got %s", reaVersion, version)
+	if version != expected {
+		return fmt.Errorf("verify installed REA: expected %s, got %s", expected, version)
 	}
 	if err := os.WriteFile(filepath.Join(candidate, "praimate-mcp.mjs"), []byte(reaMCPLauncher), 0600); err != nil {
 		return err
