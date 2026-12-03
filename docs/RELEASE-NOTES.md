@@ -1,19 +1,15 @@
-# PrAImate 1.3.12
+# PrAImate 1.3.13
 
-[Install Desktop, Server or Android](https://github.com/sPROFFEs/PrAImate/blob/v1.3.12/docs/INSTALLATION.md).
+[Install Desktop, Server or Android](https://github.com/sPROFFEs/PrAImate/blob/v1.3.13/docs/INSTALLATION.md).
 
-- The local Server app uses the system folder chooser while connected to its
-  background service. Browsers and Android can browse server folders with an
-  administrator device.
-- Detach chats, Code terminals, Studio and worker sessions from the local
-  Server app into native windows.
-- Updates show the running version and executable path. Server detects an
-  executable already replaced on disk, avoids downloading it again and offers
-  to restart a supervised service. The Server update channel selects the
-  archive for its edition and platform, including when falling back to GitHub's
-  release page.
+- Managed REA installs and updates resolve the latest stable package from npm.
+  PrAImate checks the candidate's CLI version before replacing an installed copy.
+- On Linux, windows can grow when a VM display is enlarged or they move to a
+  larger monitor. The window size no longer depends on the display at launch.
+- Chat and Studio reflow when the window changes size. The dashboard and Studio
+  use more of an ultrawide display while chat keeps a readable message width.
 
 Desktop and Server packages include **Linux ARM64/aarch64**. Shared standalone
-tools appear once per platform. The signed Android preview is **1.3.12**.
+tools appear once per platform. The signed Android preview is **1.3.13**.
 `SHA256SUMS` covers the release artifacts, including the Windows compatibility
 aliases.

@@ -421,7 +421,7 @@
   let chatOpen = true
   const mobile = !!window.praimateMobile
   let mobilePane = 'editor'
-  $: gridCols = `${treeOpen ? '220px' : '30px'} 1fr ${chatOpen ? '340px' : '30px'}`
+  $: gridCols = `${treeOpen ? 'clamp(145px, 17vw, var(--studio-files-max, 220px))' : '30px'} minmax(0, 1fr) ${chatOpen ? 'clamp(220px, 27vw, var(--studio-chat-max, 340px))' : '30px'}`
 
   // --- toolbar + preview ---------------------------------------------------
 
@@ -1156,9 +1156,13 @@
     grid-template-rows: minmax(0, 1fr);
     gap: 10px;
     height: 100vh;
+    height: 100dvh;
     padding: 10px;
     box-sizing: border-box;
     overflow: hidden;
+  }
+  @media (min-width: 1920px) {
+    .studio { --studio-files-max: 300px; --studio-chat-max: 560px; }
   }
   .rail {
     border: 1px solid var(--border);
@@ -1183,7 +1187,7 @@
     background: var(--bg-panel);
     padding: 6px;
   }
-  .tree-head { display: flex; align-items: center; gap: 6px; padding: 4px 6px 8px; font-size: 12px; color: var(--text-dim); }
+  .tree-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 4px 6px 8px; font-size: 12px; color: var(--text-dim); }
   /* Identical square buttons so the hide/new controls line up with the
      folder label instead of floating at mismatched heights. */
   .tree-head :global(.btn.sm),

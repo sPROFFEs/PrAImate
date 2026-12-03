@@ -709,6 +709,8 @@
 <style>
   .termhost {
     height: calc(100vh - 150px);
+    height: calc(100dvh - 150px);
+    min-height: 120px;
     border: 1px solid var(--border);
     border-radius: var(--radius);
     background: #101218;

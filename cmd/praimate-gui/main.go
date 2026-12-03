@@ -133,7 +133,7 @@ func main() {
 	prepareDesktopIdentity()
 	prepareVoiceEnvironment()
 
-	err := wails.Run(&options.App{
+	window := &options.App{
 		Title:     title,
 		Width:     1280,
 		Height:    820,
@@ -158,8 +158,14 @@ func main() {
 			ProgramName: "praimate",
 			Icon:        windowIcon,
 		},
-	})
-	if err != nil {
+	}
+	if runtime.GOOS == "linux" {
+		// In Wails GTK, zero sets a maximum from the monitor at startup.
+		// Keep the window resizable after a VM display grows or the window
+		// moves to a larger monitor. Stay within X11’s signed coordinate range.
+		window.MaxWidth, window.MaxHeight = 32767, 32767
+	}
+	if err := wails.Run(window); err != nil {
 		panic(err)
 	}
 }

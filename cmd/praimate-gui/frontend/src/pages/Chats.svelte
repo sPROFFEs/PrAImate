@@ -1225,8 +1225,21 @@
   {/if}
 
 <style>
-  .chat-toolbar { flex-wrap: wrap; }
-  .findbar { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; }
+  .chat-view {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    margin-inline: auto;
+  }
+  :global(html:not(.praimate-mobile)) .chat-view {
+    height: 100%;
+    min-height: 360px;
+    max-width: 1160px;
+  }
+  .chat-toolbar { flex-wrap: wrap; flex-shrink: 0; }
+  .chat-toolbar .grow { min-width: 0; overflow-wrap: anywhere; }
+  .chat-toolbar .pill { white-space: normal; overflow-wrap: anywhere; }
+  .findbar { display: flex; flex-shrink: 0; align-items: center; gap: 6px; margin-bottom: 8px; }
   .findbar .field { flex: 1; min-width: 0; }
   .find-count { min-width: 64px; text-align: center; color: var(--text-dim, inherit); font-size: 12px; white-space: nowrap; }
   :global(::highlight(chat-find)) { background: color-mix(in srgb, #ffd54a 45%, transparent); color: inherit; }
@@ -1236,14 +1249,14 @@
     border-radius: var(--radius);
     background: var(--bg);
     padding: 14px;
-    /* header row (~48px) + composer (~60px) + page padding: the thread
-       takes everything else so there's no dead gap under the composer. */
-    height: calc(100vh - 172px);
+    flex: 1 1 0;
+    min-height: 72px;
     overflow-y: auto;
     margin-bottom: 12px;
   }
   .composer {
     display: flex;
+    flex-shrink: 0;
     gap: 8px;
     align-items: flex-end;
   }
