@@ -11,7 +11,6 @@ import (
 	"regexp"
 	"runtime"
 	"sync"
-	"time"
 )
 
 const reaPackage = "rea-agents"
@@ -46,7 +45,7 @@ func reaDirectory() (string, error) {
 }
 
 func reaCLI(dir string) string {
-	return filepath.Join(dir, "node_modules", "rea-agents", "scripts", "rea.mjs")
+	return filepath.Join(dir, "node_modules", reaPackage, "scripts", "rea.mjs")
 }
 
 func findREANode() (string, error) {
@@ -88,27 +87,24 @@ func detectREA(ctx context.Context, tool *Tool) {
 	tool.Binary, tool.Available = reaCLI(dir), true
 }
 
-// Resolve the official stable channel immediately before installation, then
-// use the exact version for the staged install and the CLI verification.
-func latestREAVersion(ctx context.Context, dir, npm string, npmArgs []string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	args := append(npmArgs, "view", reaPackage+"@latest", "version", "--json", "--prefer-online", reaRegistry)
-	cmd := exec.CommandContext(ctx, npm, args...)
-	hideConsole(cmd)
-	cmd.Dir = dir
-	data, err := cmd.Output()
+// Verify the package npm actually selected, independently of npm's
+// informational output or the user's npm display settings.
+func stagedREAVersion(dir string) (string, error) {
+	data, err := os.ReadFile(filepath.Join(dir, "node_modules", reaPackage, "package.json"))
 	if err != nil {
-		if ctx.Err() != nil {
-			err = ctx.Err()
-		}
-		return "", fmt.Errorf("resolve the latest stable REA from npm: %w", err)
+		return "", fmt.Errorf("read the installed REA package metadata: %w", err)
 	}
-	var version string
-	if json.Unmarshal(data, &version) != nil || !reaStableVersion.MatchString(version) {
-		return "", fmt.Errorf("npm did not return a stable REA version")
+	var pkg struct {
+		Name    string `json:"name"`
+		Version string `json:"version"`
 	}
-	return version, nil
+	if err := json.Unmarshal(data, &pkg); err != nil {
+		return "", fmt.Errorf("decode the installed REA package metadata: %w", err)
+	}
+	if pkg.Name != reaPackage || !reaStableVersion.MatchString(pkg.Version) {
+		return "", fmt.Errorf("npm did not install a stable %s package", reaPackage)
+	}
+	return pkg.Version, nil
 }
 
 func installREA(ctx context.Context, stdout, stderr io.Writer) error {
@@ -151,14 +147,14 @@ func installREA(ctx context.Context, stdout, stderr io.Writer) error {
 		}
 		npm, npmArgs = node, []string{npmScript}
 	}
-	fmt.Fprintln(stdout, "Checking npm for the latest stable REA…")
-	expected, err := latestREAVersion(ctx, candidate, npm, npmArgs)
-	if err != nil {
+	fmt.Fprintln(stdout, "Installing the latest stable REA from npm…")
+	args := append(npmArgs, "install", "--global=false", "--ignore-scripts", "--engine-strict", "--no-audit", "--no-fund",
+		"--prefer-online", "--offline=false", reaRegistry, "--prefix", candidate, "--save-exact", reaPackage+"@latest")
+	if err := runToolCommand(ctx, stdout, stderr, candidate, nil, npm, args...); err != nil {
 		return err
 	}
-	args := append(npmArgs, "install", "--global=false", "--ignore-scripts", "--engine-strict", "--no-audit", "--no-fund",
-		reaRegistry, "--prefix", candidate, "--save-exact", reaPackage+"@"+expected)
-	if err := runToolCommand(ctx, stdout, stderr, candidate, nil, npm, args...); err != nil {
+	expected, err := stagedREAVersion(candidate)
+	if err != nil {
 		return err
 	}
 	version, err := probeToolVersion(ctx, node, reaCLI(candidate))
