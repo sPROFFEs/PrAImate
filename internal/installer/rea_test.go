@@ -21,16 +21,17 @@ func TestManagedREAUsesStableVersionAndKeepsWorkingInstallOnFailure(t *testing.T
 		"node": "cat \"$1\"",
 		"npm": `case "$1" in
   view)
-    [ "$2" = "rea-agents@latest" ] && [ "$3" = "version" ] || exit 1
-    printf '"%s"\n' "$FIXTURE_REA_LATEST"
+    printf '{"version":"%s"}\n' "$FIXTURE_REA_LATEST"
     ;;
   install)
     for arg in "$@"; do case "$arg" in
-      rea-agents@*) version="${arg#rea-agents@}" ;;
+      rea-agents@latest) latest=yes ;;
       --ignore-scripts) ignore_scripts=yes ;;
     esac; done
-    [ "$version" = "$FIXTURE_REA_LATEST" ] && [ "$ignore_scripts" = yes ] || exit 1
+    [ "$latest" = yes ] && [ "$ignore_scripts" = yes ] || exit 1
+    version="$FIXTURE_REA_LATEST"
     mkdir -p node_modules/rea-agents/scripts
+    printf '{"name":"rea-agents","version":"%s"}\n' "$version" > node_modules/rea-agents/package.json
     printf '%s\n' "${FIXTURE_REA_PROBE_VERSION:-$version}" > node_modules/rea-agents/scripts/rea.mjs
     ;;
   *) exit 1 ;;
@@ -58,7 +59,7 @@ esac`,
 	}
 	assertInstalled("8.42.0")
 	t.Setenv("FIXTURE_REA_LATEST", "8.43.0-beta.1")
-	if err := installREA(ctx, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "stable REA version") {
+	if err := installREA(ctx, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "stable rea-agents package") {
 		t.Fatalf("prerelease tag accepted: %v", err)
 	}
 	assertInstalled("8.42.0")
