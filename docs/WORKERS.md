@@ -4,6 +4,13 @@ Workers coordinates three independently configured model profiles: **Reasoner**
 (`primary`), **Middle** and **Fast**. The feature is available in the Desktop
 Workers page and the Studio / VS Code extension's **PrAImate: Workers** view.
 
+Choose **Hierarchical worker chat** when you want to send follow-ups to the
+Reasoner and let it delegate during the conversation. Choose **Parallel task
+graph** when you want to review the plan first, run independent tasks in
+parallel and decide which completed changes to merge. For a repeatable
+sequence of prompts assigned to one agent, use an
+[agent workflow](AGENT_GUIDE.md#add-workflows).
+
 ## Task board and attempts
 
 The execution monitor uses four columns: **Needs you**, **Working**, **Done** and
@@ -26,9 +33,10 @@ operations in Desktop and VS Code. This design adapts the durable run/task/attem
 and agent dashboard patterns reviewed in [ORCA](https://github.com/stablyai/orca)
 (revision `7b26725ff4b38e1981ad2e1153118fa24faa7ac3`). PrAImate retains its
 three profiles, host tool protocol and encrypted database. Execution belongs to
-the owning PrAImate process: closing a monitor keeps it running; closing the app
-interrupts it and requires explicit continuation after reopening. There is no
-independent persistent terminal daemon in this implementation.
+the owning PrAImate process. Closing a monitor keeps the run active. Desktop
+shutdown or Server service shutdown interrupts it and requires explicit
+continuation after the owner restarts. A remote window disconnect leaves the
+Server service running.
 
 ## Parallel task graphs
 

@@ -257,6 +257,10 @@ the matching archive prefix. Server accepts combined releases containing Server
 assets and legacy `server-v*` releases, skipping Desktop-only releases. Restart
 Server explicitly after an update when its active work can be interrupted.
 
+If assets were rebuilt under the same release tag, the updater sees the same
+version. Re-run the installer for the matching edition and prefix to pick up
+the replacement artifacts. Keep the existing profile.
+
 Updates validate both the exact archive name and its internal `praimate-edition`
 marker before replacing any executable. A process whose edition disagrees with
 the installed marker refuses to update that directory. Legacy unmarked archives

@@ -80,21 +80,26 @@ compiling.
 
 ## 6. Compile to a target
 
+Use an empty output folder so you can review the generated files before
+copying them into an existing project. `wpc` can overwrite files at its
+target paths. OpenCode and PrAImate Code can use the project `AGENTS.md` from
+the `codex` target.
+
 ```sh
 # Claude Code:
-wpc compile code-review --target claude --out .
+wpc compile code-review --target claude --out dist/
 
 # Cursor:
-wpc compile code-review --target cursor --out .
+wpc compile code-review --target cursor --out dist/
 
 # Codex CLI or an AGENTS.md-compatible host:
-wpc compile code-review --target codex --out .
+wpc compile code-review --target codex --out dist/
 
 # Generic AGENTS.md-style:
-wpc compile code-review --target generic --out .
+wpc compile code-review --target generic --out dist/
 
 # Legacy mika-code module layout:
-wpc compile code-review --target mika --out .
+wpc compile code-review --target mika --out dist/
 ```
 
 Or all at once for a multi-tool team:

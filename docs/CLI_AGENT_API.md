@@ -55,9 +55,9 @@ praimate agent run \
 URL is accepted only when it matches that saved endpoint. This prevents a
 headless caller from redirecting the encrypted API key to another server. The
 key is loaded from encrypted settings and is deliberately not accepted in
-argv. Local routing is available for OpenClaude, OpenCode, and PrAImate Code.
-Claude Code stays on Anthropic routing, and Codex local routing remains
-unsupported. A Claude-style local run must select `--cli openclaude`.
+argv. Local routing is available for PrAImate CLI, OpenClaude, OpenCode and
+PrAImate Code. Claude Code uses Anthropic routing and Codex uses its own
+provider configuration. For a Claude-style local run, select `--cli openclaude`.
 
 Local runs perform an authenticated model-list preflight before launching the
 CLI. This catches unloaded, renamed, and unauthorized models without starting

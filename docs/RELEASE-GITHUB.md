@@ -12,7 +12,7 @@ Keep these defaults aligned:
 - `scripts/build.sh`
 - `scripts/build.ps1`
 
-The [release workflow](https://github.com/sPROFFEs/PrAImate/blob/main/.github/workflows/release.yml) runs on a pushed `v*`
+The [release workflow](../.github/workflows/release.yml) runs on a pushed `v*`
 tag or manual dispatch. It builds Linux amd64/arm64, Windows amd64/arm64 and macOS
 Intel and Apple Silicon on separate native runners. On the server branch, a v* tag
 builds both editions, reuses shared binaries and stages each standalone tool only
@@ -21,17 +21,21 @@ the artifacts, generates
 `SHA256SUMS`, and creates or updates the matching GitHub release. A branch push alone does not publish a release. New releases remain drafts until
 all assets have uploaded; any failed verification/build prevents publication.
 
-For example, after reviewing and committing the version and source changes:
+After committing the version and source changes, push both maintained
+branches and tag the intended Server revision for a combined release. Set
+`release_version` to the version in `internal/version/version.go` before
+running these commands.
 
 ```bash
-git tag -a v1.2.27 -m "PrAImate 1.2.27"
-git push origin server
-git push origin v1.2.27
+git push origin main server
+git tag -a "v${release_version}" server -m "PrAImate ${release_version}"
+git push origin "refs/tags/v${release_version}"
 ```
 
 Tags use a `v` prefix in this workflow; the stamped application version does
-not. For manual dispatch, enter the unprefixed version and choose whether the
-release should be a draft or prerelease. Publication remains an explicit step.
+not. For manual dispatch, enter the unprefixed version. The `draft` input
+keeps the release private after upload. The `prerelease` input publishes it as
+a prerelease. Use a standard `v` tag for a stable combined release.
 
 ## Local builds
 
@@ -43,7 +47,7 @@ On Linux amd64:
 
 ```bash
 PATH="$HOME/.bun/bin:$HOME/.local/bin:$PATH" \
-  bash scripts/build.sh --version=1.2.27 --with-code --with-graphify
+  bash scripts/build.sh --with-code --with-graphify
 ```
 
 This builds Linux amd64 and cross-compiles the Windows GUI bundles. Optional
@@ -52,12 +56,12 @@ GUI cross-compilation does not produce those standalone Windows tools. Build
 Linux arm64 bundles on a native arm64 host. Build macOS on a Mac of the matching architecture:
 
 ```bash
-bash scripts/build.sh darwin-arm64 --version=1.2.27 --with-code --with-graphify
+bash scripts/build.sh darwin-arm64 --with-code --with-graphify
 # On an Intel Mac:
-bash scripts/build.sh darwin-amd64 --version=1.2.27 --with-code --with-graphify
+bash scripts/build.sh darwin-amd64 --with-code --with-graphify
 ```
 
-On Windows, `scripts/build.ps1 -Version 1.2.27` builds the Windows GUI bundles.
+On Windows, `scripts/build.ps1` builds the Windows GUI bundles.
 The automated workflow uses Bash and builds optional tools on native runners.
 Review the actual output: missing Bun or uv can skip optional assets, and an
 arm64 target on an amd64 Windows runner cannot build native Graphify.
@@ -130,8 +134,9 @@ published preview uses the same signing identity as the initial local test APKs.
 
 The Android job runs JVM tests, lint and APK signature verification, then publishes
 only `praimate-mobile-preview.apk`. Its version code is derived monotonically from
-the semantic version. `scripts/build-android.sh` takes VERSION from the environment
-or internal/version/version.go. Native installation, permission and real Access
+the Android semantic version. Bump `mobile/android/VERSION` when shipping a new
+Android client. `scripts/build-android.sh` defaults to that file and accepts a
+`VERSION` environment override. Native installation, permission and real Access
 flows still require a working Android device.
 
 Shared standalone assets are staged from the Desktop build, once per platform.

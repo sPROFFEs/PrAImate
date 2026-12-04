@@ -15,7 +15,7 @@ automatically added to the PrAImate GUI's CLI list.
 | `claude`  | `<project>` or `~`             | project or user          | next session   |
 | `cursor`  | `<project>`                    | project only             | next prompt    |
 | `mika`    | `<project>` or `~/.mika`       | legacy project or user   | next session   |
-| `codex`   | `<project>` or `~/.codex`      | project or user          | next prompt    |
+| `codex`   | `<project>` or `~/.codex`      | project or Codex user    | next session   |
 | `generic` | anywhere                       | depends on host          | manual         |
 
 "Project" means the out-dir is your repo root; the host CLI picks it up
@@ -187,12 +187,14 @@ specific name (e.g. `CLAUDE.md`, `GEMINI.md`, `WARP.md`). Rename
 ## Compiling for everything at once
 
 ```sh
-wpc compile my-workpath --target all --out .
+wpc compile my-workpath --target all --out dist/
 ```
 
-Writes all five targets side by side. Safe to run in any project — each
-target uses its own subtree (`.claude/`, `.cursor/`, `modules/`,
-`AGENTS.md`, `<name>.md`).
+Writes all five outputs side by side in the output directory (`.claude/`,
+`.cursor/`, `modules/`, `AGENTS.md`, `<name>.md`). Compile into an empty
+staging folder and review the generated files before activating them in an
+existing project. Compiling directly into the project can overwrite existing
+files at those paths.
 
 ## Re-compiling
 

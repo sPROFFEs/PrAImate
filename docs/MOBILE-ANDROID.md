@@ -137,8 +137,10 @@ tables, code blocks and tab strips scroll within their own section.
 
 Studio and agent authoring switch between files, editor and assistant panels
 instead of shrinking three desktop columns onto a phone. Project windows open
-as separate Android activities; Back returns to the previous workspace. Terminal
-sessions include a normal text field for the Android keyboard, a **Send ↵**
+as separate Android activities; Back returns to the previous workspace.
+Administrators can use **Browse…** when selecting a project folder on the
+Server host. See [Project folders and detached sessions](REMOTE-SERVER.md#project-folders-and-detached-sessions).
+Terminal sessions include a normal text field for the Android keyboard, a **Send ↵**
 button, and an extra row for Enter, Escape, Tab, control keys and arrows. Sending
 uses the existing server PTY and preserves Unicode and bracketed paste. The
 draft remains available if delivery fails; commands are never retried

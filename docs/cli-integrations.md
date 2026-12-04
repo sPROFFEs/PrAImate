@@ -39,8 +39,8 @@ Build with native automatic approval. Planning still selects Plan. The native
 edit regression starts with Plan as the backend default and verifies a real
 read/edit cycle against an isolated completion fixture.
 
-OpenCode **1.18.34** (the stable release checked on October 1, 2026) is compatible
-with the updated adapter. The official Linux binary was tested against an
+OpenCode **1.18.34** was verified with the adapter on October 1, 2026. The
+official Linux binary was tested against an
 isolated OpenAI-compatible HTTP fixture: a new conversation, native session
 resumption, loading a project skill, a stdio MCP call, a shell command that writes
 a temporary file, JSON usage events, the per-launch usage plugin, and a simulated
@@ -111,23 +111,35 @@ bundled runtime/TLS patches. On amd64 without AVX2, the bundled baseline variant
 is used when available; otherwise resolution falls back to the managed copy.
 The updater also refreshes installed baseline sidecars.
 
-Accept the presented certificate and its issuing CA chain in Local LLM settings
-before connecting. Consent is stored in the encrypted database. PrAImate-launched
-PrAImate Code and OpenCode providers use an authenticated loopback transport for
-accepted HTTPS hosts. The core validates the remote HTTPS connection with the
-same verifier as model discovery and praimate-cli, preserving the accepted leaf
-pin, hostname and expiry checks. This also supports a private server that omits
-its root or intermediate CA, without depending on the CLI runtime's support for
-partial chains. Existing accepted leaf certificates do not require a CA import.
+Registered HTTPS Local LLM providers in PrAImate-launched PrAImate Code and
+OpenCode use an authenticated loopback transport. Core verifies the upstream
+certificate with the same verifier as model discovery and PrAImate CLI,
+including on hosts without a saved exception. It uses system roots and any
+trust approved for that origin, and checks hostname and expiry.
+
+If a server omits an intermediate and verification reports an unknown issuer,
+Core can retrieve the issuer from the leaf or intermediate certificate's AIA
+URL. It fetches over public HTTP or HTTPS without credentials, proxies or
+redirects, checks the issuer signature and verifies the rebuilt chain against
+existing trust. Recovered intermediates stay in memory. Configure the server
+to send its complete intermediate chain if the issuer URL is unavailable or
+private.
+
+For an unknown issuer error that persists, such as
+`UNABLE_TO_GET_ISSUER_CERT_LOCALLY`, use **Test connection** in Local LLM to
+review the presented certificate. The confirmation shows its SHA-256
+fingerprint and expiry. Consent is stored in the encrypted database and scoped
+to the HTTPS origin. Existing accepted leaf pins continue to work.
 
 To trust a private CA across leaf certificate renewals instead, expand **Private
 certificate authority** in Host Settings, paste its public root CA PEM (plus
 intermediates if needed), then confirm **Review & trust CA**. Never paste a private
-key. Explicit CA trust replaces the leaf pin for that host and allows certificates
-issued by the approved CA. The local transport re-checks consent on each request,
-blocks redirects and removes its authentication header before forwarding to the
-remote provider. Revoking consent also blocks new requests from existing CLI
-processes. Its transient routes do not change saved provider URLs, and its
+key. Explicit CA trust replaces the leaf pin for that host and allows valid
+certificates issued by the approved CA. The local transport re-checks consent on
+each request, blocks redirects and removes its authentication header before
+forwarding. **Remove certificate exception** restores system trust, including
+for subsequent requests from existing CLI processes. Its transient routes do
+not change saved provider URLs, and its
 listener closes with the core.
 CLI launch environments exclude its loopback address from HTTP proxies while
 preserving the user's other proxy exclusions and upstream proxy settings.
