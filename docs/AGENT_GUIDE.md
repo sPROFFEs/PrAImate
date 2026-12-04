@@ -265,8 +265,11 @@ mcp_servers:
   - project-database
 ```
 
-At launch, PrAImate resolves these IDs and writes project-scoped MCP
-configuration for Claude/OpenClaude, Codex, OpenCode, or PrAImate Code.
+At launch, PrAImate resolves these IDs. PrAImate CLI uses its own MCP client.
+Claude Code, OpenClaude, Codex, OpenCode and PrAImate Code receive
+CLI-specific project configuration. Copilot and Antigravity receive
+configuration for the invocation. See the [MCP guide](GUIDE.md#mcp) for
+transports and session selection.
 Disabled referenced servers are skipped. A missing referenced ID causes the
 launch to fail with an MCP resolution error.
 
@@ -285,6 +288,9 @@ Each workflow may define:
 - `name`: required and unique within the agent;
 - `description`: optional user-facing explanation;
 - `inputs`: optional values collected before the run;
+- `skills` and `skills_lock`: optional skill selection and version locks for
+  the workflow;
+- `finish_evidence`: optional evidence requirements for managed completion;
 - `steps`: one or more ordered steps.
 
 If an agent has one workflow, that workflow is selected automatically. If it
@@ -352,6 +358,12 @@ steps:
 The first message runs as a new CLI turn. Later messages resume the native CLI
 session where supported. Running all workflows together requires a resumable
 CLI because context is shared between workflows.
+
+On the **Agents** page, open **Run workflow** on the agent card and select a
+workflow or **Run all workflows**. The runner lets you choose the workspace,
+fill the declared inputs and set the CLI, model and permissions for the run.
+Use [Workers](WORKERS.md) when a task needs delegation, a dependency graph
+or review of changes across isolated Git worktrees.
 
 Desktop workflow runs provide an explicit permission selector, including Agent default and safe mode. Native CLI permissions use the selected level; managed agents use their configured capabilities and host approvals. The agent-level `tools` list alone does not restrict a native CLI.
 
@@ -492,8 +504,9 @@ current release.
 
 ## Export and import
 
-The Agents page accepts `.yaml`, `.yml`, `.praimate-agent`, and `.zip`
-imports.
+The Agents page accepts `.yaml`, `.yml`, `.md`, `.markdown`, `.praimate-agent`
+and `.zip` imports. See [Markdown compatibility](#import-and-export-markdown-agents)
+for conversion and the limits of Markdown round-tripping.
 
 ### Bare YAML
 
@@ -513,11 +526,19 @@ agent.yaml
 runtime.json
 knowledge/**
 requirements/**
+skills.lock.json
+skill-locks/*.json
+skills/**
 ```
 
 The complete managed knowledge folder is included, including a built Graphify
 index. The complete requirements folder is also included. `runtime.json` is
 included only when advanced capabilities have been configured.
+
+When agent or workflow skills are locked, the archive carries their locks,
+inventory and exact skill packages with their resources. Review the bundled
+content, approve its listed digests and choose **Import agent and skills**.
+Bare YAML carries skill selection metadata only. See [Managed skills](GUIDE.md#skills).
 
 Import validates and extracts a pack in a staging directory before replacing
 live agent data. Importing an existing agent ID updates its definition and, for
@@ -529,11 +550,11 @@ any script before running it.
 ### What a pack does not contain
 
 - MCP server definitions or MCP secrets;
-- Local LLM endpoints, API keys, or model settings;
+- saved Local LLM host profiles or their credentials;
 - cloud-provider API keys used to build RAG;
 - CLI executables, authentication, or account state;
 - Graphify or other managed tool executables;
-- skills;
+- remote knowledge API keys;
 - chats, sessions, schedules, watchers, or projects.
 
 ## Complete YAML reference
@@ -555,6 +576,10 @@ any script before running it.
 | `default_workflow` | string | No | Exact name of a declared workflow |
 | `surfaces` | string list | No | Any of `chat`, `terminal`, `editor`; omitted means all |
 | `knowledge` | string | No | `raw`, `rag`, or omitted |
+| `knowledge_config` | object | No | Optional built-in enrichment or remote retrieval settings. See [Agent knowledge](KNOWLEDGE.md). |
+| `skills` | object | No | Skill selection and optional lockfile path for this agent |
+| `skills_lock` | object | No | Locked skill versions and digests for portable import/export |
+| `foreign` | object | No | Preserved metadata from imported Markdown definitions |
 | `requirements` | object | No | One target OS, script filename, and optional instructions |
 
 Unknown YAML keys are ignored by the current decoder. Do not rely on this for

@@ -16,23 +16,27 @@ Keep these defaults aligned:
 - `scripts/build.sh`
 - `scripts/build.ps1`
 
-The [release workflow](https://github.com/sPROFFEs/PrAImate/blob/main/.github/workflows/release.yml) runs on a pushed `v*`
+The [release workflow](../.github/workflows/release.yml) runs on a pushed `v*`
 tag or manual dispatch. It builds Linux amd64/arm64, Windows amd64/arm64 and macOS
 Intel and Apple Silicon on separate native runners, merges their artifacts, generates
 `SHA256SUMS`, and creates or updates the matching GitHub release. A push to
 `main` alone does not publish a release.
 
-For example, after reviewing and committing the version and source changes:
+For a Desktop-only release, commit the version and source changes and set
+`release_version` to the version in `internal/version/version.go` before
+running these commands. Use the combined workflow for a release that also
+ships Server and Android.
 
 ```bash
-git tag -a v1.2.26 -m "PrAImate 1.2.26"
 git push origin main
-git push origin v1.2.26
+git tag -a "v${release_version}" main -m "PrAImate ${release_version}"
+git push origin "refs/tags/v${release_version}"
 ```
 
 Tags use a `v` prefix in this workflow; the stamped application version does
-not. For manual dispatch, enter the unprefixed version and choose whether the
-release should be a draft or prerelease. Publication remains an explicit step.
+not. For manual dispatch, enter the unprefixed version. The `draft` input
+keeps the release private after upload. The `prerelease` input publishes it as
+a prerelease.
 
 ## Local builds
 
@@ -44,7 +48,7 @@ On Linux amd64:
 
 ```bash
 PATH="$HOME/.bun/bin:$HOME/.local/bin:$PATH" \
-  bash scripts/build.sh --version=1.2.26 --with-code --with-graphify
+  bash scripts/build.sh --with-code --with-graphify
 ```
 
 This builds Linux amd64 and cross-compiles the Windows GUI bundles. Optional
@@ -53,12 +57,12 @@ GUI cross-compilation does not produce those standalone Windows tools. Build
 Linux arm64 bundles on a native arm64 host. Build macOS on a Mac of the matching architecture:
 
 ```bash
-bash scripts/build.sh darwin-arm64 --version=1.2.26 --with-code --with-graphify
+bash scripts/build.sh darwin-arm64 --with-code --with-graphify
 # On an Intel Mac:
-bash scripts/build.sh darwin-amd64 --version=1.2.26 --with-code --with-graphify
+bash scripts/build.sh darwin-amd64 --with-code --with-graphify
 ```
 
-On Windows, `scripts/build.ps1 -Version 1.2.26` builds the Windows GUI bundles.
+On Windows, `scripts/build.ps1` builds the Windows GUI bundles.
 The automated workflow uses Bash and builds optional tools on native runners.
 Review the actual output: missing Bun or uv can skip optional assets, and an
 arm64 target on an amd64 Windows runner cannot build native Graphify.

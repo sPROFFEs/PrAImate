@@ -151,6 +151,14 @@ Each `*.md` becomes a named subagent. Auto-discovery:
 Override with the `agents` array. An agent's `tools` field is a name
 allowlist; an empty/missing list means *all* workpath tools are available.
 
+### `knowledge/` — optional
+
+Put reference files under `knowledge/`, including nested folders. The
+compiler discovers files recursively and skips hidden entries. Claude, Codex,
+Generic and legacy mika outputs copy the files. Cursor includes the reference
+list in its rule. See [Agent knowledge](KNOWLEDGE.md) for the application's
+knowledge index.
+
 ## Validation rules
 
 Run `wpc validate <dir>` to check. Fatal errors:

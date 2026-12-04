@@ -66,9 +66,9 @@ Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/sPROFFEs/Pr
 
 Both editions use the same default prefix and profile. Use separate prefixes and
 `PRAIMATE_HOME` values to keep both; otherwise a second install replaces the first.
-For Android, install the signed [preview APK](https://github.com/sPROFFEs/PrAImate/releases/download/v1.2.27/praimate-mobile-preview.apk)
-and connect it to a running Server using HTTPS and a device pairing code. See
-[Server setup](REMOTE-SERVER.md) and the [Android guide](MOBILE-ANDROID.md).
+For Android, install the [signed APK](MOBILE-ANDROID.md#install-the-published-apk)
+and connect it to a running Server using HTTPS and a device pairing code.
+See [Server setup](REMOTE-SERVER.md).
 
 Launch and maintenance commands:
 
@@ -100,12 +100,14 @@ Release target archives:
 | System | Desktop archive | Server archive |
 |---|---|---|
 | Linux amd64 | `praimate-linux-amd64.tar.gz` | `praimate-server-linux-amd64.tar.gz` |
+| Linux arm64 / aarch64 | `praimate-linux-arm64.tar.gz` | `praimate-server-linux-arm64.tar.gz` |
 | Windows amd64 | `praimate-windows-amd64.zip` | `praimate-server-windows-amd64.zip` |
 | Windows arm64 | `praimate-windows-arm64.zip` | `praimate-server-windows-arm64.zip` |
 | macOS Intel | `praimate-darwin-amd64.tar.gz` | `praimate-server-darwin-amd64.tar.gz` |
 | macOS Apple Silicon | `praimate-darwin-arm64.tar.gz` | `praimate-server-darwin-arm64.tar.gz` |
 
-Linux arm64 can be built on a native arm64 host with the GUI dependencies.
+Linux arm64 packages are published for both editions. A native arm64 host with
+the GUI dependencies can also build from source.
 macOS builds require a native Apple toolchain on the target architecture.
 Both Intel and Apple Silicon archives are published. The Unix installer supports
 both. Shared standalone CLI/tools are published once per platform; the APK is a
@@ -197,9 +199,10 @@ You can:
   are available;
 - reopen recorded Code sessions from the Code page.
 
-Terminal scrollback exists only in GUI memory and disappears when the process
-closes. PrAImate does not write terminal-output logs. The child CLI can still
-create its own native session files.
+PrAImate keeps a bounded scrollback buffer for a live terminal. Reattaching can
+show that recent output while the terminal is running. After it exits, history
+depends on the child CLI's saved session files. PrAImate does not write
+terminal-output logs.
 
 When no agent is selected, enabled MCP servers can still be prepared for the
 clean Code session. With an agent, the agent's MCP references and current
@@ -283,11 +286,15 @@ Choose **Workers → New worker chat**, select a workspace and configure the
 Reasoner, Middle and Fast profiles. Each profile has its own CLI/runtime, model,
 permissions and limits. The same CLI can be selected with different models.
 
-The creation dialog stores those profiles with the new chat. Follow live
-requests, responses and delegated results in three collapsible horizontal
-panes. Saved chats support follow-up, Stop, Rename and Delete. Interrupted
-chats retain recorded activity for review before continuing. Workers is also
-available in the Studio extension through **PrAImate: Workers**.
+Choose **Hierarchical worker chat** for delegation during a conversation or
+**Parallel task graph** to draft a plan with dependencies and run tasks in
+separate Git worktrees. Select a task card to see live output, tool events,
+handoffs and previous attempts. Use **Open execution window** for a separate
+monitor on Desktop, or **PrAImate: Workers** in the Studio extension.
+
+The creation dialog saves the profiles with the run. Use **Run settings** on
+an inactive run to adjust them. Interrupted runs retain their activity and
+changes for inspection before continuing.
 
 See the [Workers guide](WORKERS.md) for delegation, real host tools, context
 isolation, limits and the distinction between controlled tests and live model
@@ -295,8 +302,9 @@ quality.
 
 ## Agents
 
-The Agents page manages reusable YAML agents and imports Markdown agent definitions. The old legacy-template import
-button is not part of the current UI.
+The Agents page manages reusable YAML agents and imports Markdown agent
+definitions. An agent defines instructions, compatible CLIs and optional
+knowledge, skills, MCP servers and workflows.
 
 An agent can define:
 
@@ -322,8 +330,20 @@ Optional fields include:
 - raw or `rag` knowledge mode;
 - a requirements script.
 
+The YAML `tools` field describes intended capabilities. Configure actual
+permissions in the session or in the managed runtime manifest.
+
 Requirements scripts can install software and modify the computer. PrAImate
 shows an explicit confirmation before running one.
+
+### Workflows
+
+Select **Run workflow** on an agent card, choose its named workflow, set the
+workspace and fill in the inputs. Each workflow runs its prompts in order
+using the selected agent and CLI. **Run all workflows** shares the resumable
+CLI session across workflows. Workers has its own planning, delegation and
+parallel execution flow. See [Workflow definitions](AGENT_GUIDE.md#add-workflows)
+and the [headless agent API](CLI_AGENT_API.md#run-a-named-workflow).
 
 ### Agent Studio
 
@@ -332,7 +352,7 @@ Agent Studio offers three entry paths:
 - **Guided** asks for the agent's purpose, knowledge mode, capabilities, and a
   preset, then previews the exact generated files before creation.
 - **Manual** creates the familiar YAML agent and leaves every field editable.
-- **Import** accepts a bare YAML definition or a portable agent pack.
+- **Import** accepts YAML, Markdown or a portable agent pack.
 
 The three guided presets are deterministic. Simple and Tool-enabled use the
 existing native CLI runtime. Autonomous uses the managed single-agent runtime
@@ -377,12 +397,14 @@ Each agent can keep files under:
 Modes:
 
 - **raw**: the agent is instructed to read relevant files directly;
-- **rag**: built-in offline retrieval indexes text/code; Graphify remains optional for semantic extraction and PDF/media.
+- **rag**: built-in retrieval indexes text and code in Go without a model by
+  default. Optional enrichment uses an installed CLI or local model. You can
+  also select Graphify or a remote knowledge service.
 
 The GUI can add files or folders, edit supported text files, remove entries,
 choose the built-in or a Graphify indexing backend, and rebuild the index.
 Built-in queries refresh changed files automatically and include source citations.
-See [Agent guide](AGENT_GUIDE.md#built-in-rag-and-optional-graphify) for limits.
+See [Agent knowledge](KNOWLEDGE.md) for indexing, enrichment and the remote API.
 
 ### Agent packs
 
@@ -406,8 +428,8 @@ Import validates a staged copy before replacing live agent data. Built-in and
 Graphify output may travel with the pack, so an indexed agent can arrive pre-indexed.
 
 Reviewed agent packs can embed exact locked skill versions and resources.
-Import installs and approves the bundled digests; new sessions from that agent
-inherit those skills. The shared PrAImate library is separate from each CLI's
+Use **Import agent and skills** to approve the bundled digests so new sessions from
+that agent inherit the active versions. The PrAImate library is separate from each CLI's
 native skill catalogue. See [Skills](#skills) and the
 [agent pack reference](AGENT_GUIDE.md#agent-pack).
 
@@ -487,9 +509,9 @@ uv. ScrapeGraphAI uses a managed Python 3.12 environment. gstack needs Git, Bash
 and Bun and uses upstream setup to install its skills into supported hosts.
 
 Install **REA** here (or use `praimate --install-tool rea` with an unlocked
-profile). Each install or update resolves the latest stable `rea-agents`
-release from npm and checks it against your Node.js runtime before replacing
-any previous installation. After verifying the stdio connection,
+profile). Each install or update stages npm's `rea-agents@latest`, checks that
+the installed version is stable and verifies it against your Node.js runtime
+before replacing the existing copy. After verifying the stdio connection,
 PrAImate adds **REA (local artifact analysis)** to **MCP**. Select it for a
 chat or agent, or use the existing enabled MCP selection when opening a new
 managed terminal. Reopen a terminal to reload its MCP configuration.
@@ -535,12 +557,13 @@ supported child process. It is not returned to the GUI renderer.
 
 Changing the default host preserves each host's key and existing provider/model
 assignments. Models from different hosts or providers remain separate even when
-their names match. Accept a self-signed HTTPS certificate in Local LLM settings
-to use it with the native runtime, Assistant's existing-endpoint mode, or the
-patched bundled PrAImate Code. Certificate and CA consent stays scoped to the
-selected HTTPS origin. Assistant picks up trust changes on its next check or
-turn. See
-[CLI integrations](cli-integrations.md#self-signed-local-endpoints-in-praimate-code).
+their names match. Discovery, native requests and managed PrAImate Code and
+OpenCode routes share origin-scoped TLS verification. The verifier can recover
+missing intermediates for an already trusted root. Use **Test connection** to
+review a presented certificate, or **Private certificate authority** to import
+a public CA PEM for that host. Assistant's existing-endpoint mode picks up
+trust changes on its next check or turn.
+See [CLI integrations](cli-integrations.md#self-signed-local-endpoints-in-praimate-code).
 
 ### Execution preflight
 
@@ -597,8 +620,9 @@ The Local catalogue contains optional utilities PrAImate launches as local
 processes. Catalogue entries can be configured and edited like other local
 servers.
 
-Chats select enabled MCP servers per chat. Agents can reference server IDs in
-their YAML `mcp_servers` field. A requirements script can install an MCP
+Enable a server on the **MCP** page before selecting it in Chats, Code or Studio.
+Agents can reference server IDs in their YAML `mcp_servers` field. Reopen a
+running terminal to reload its MCP configuration. A requirements script can install an MCP
 implementation, but installation alone does not create its PrAImate server
 record; the server must still be configured or referenced by a known ID.
 
@@ -607,8 +631,12 @@ record; the server must still be configured or referenced by a known ID.
 ### Updates
 
 **Check for updates** compares the running version with the latest published
-GitHub release. `praimate -update` performs the actual self-update and refreshes
-the sibling GUI binary.
+release and shows the executable being checked. Updates select assets for the
+running edition, platform and architecture. Use **Update & restart** for
+Desktop, **Install server update** for Server, or `praimate -update` from the
+matching installation. A Server running as a service stages its update and
+continues on the old version until it restarts. See
+[Updates and side-by-side installation](INSTALLATION.md).
 
 ### Build bundled tools from source
 

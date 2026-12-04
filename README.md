@@ -229,14 +229,14 @@ Underlying CLIs may still keep native logs or sessions.
 | **Documents** | Work on documents with an editor and assistant chat. |
 | **Workers** | Save hierarchical chats or parallel task graphs; track CLI/model assignments, tools and handoffs in an execution window, and review isolated worktree changes. |
 | **Agents** | Create, import/export and run agents and workflows; manage built-in, optional Graphify or remote knowledge. |
-| **Skills** | Enable built-in skills or add a skill from a URL, local ZIP, or manual definition. |
+| **Skills** | Author skills or import from a local folder, ZIP, or Git repository or folder URL. Review and enable the selected versions. |
 | **CLI & Tools** | Detect, install, update, or repair supported CLIs and managed tools. |
 | **Local LLM** | Save an OpenAI-compatible endpoint, API key, and model; route supported CLIs and see an explicit warning for HTTP transport. |
-| **MCP** | Add, edit, enable, or remove locally configured stdio/HTTP MCP servers and local catalogue entries. |
+| **MCP** | Configure stdio, Streamable HTTP and legacy SSE servers. Test connections and choose the servers available to a session. |
 | **Settings** | Updates, source builds, appearance, Git backup, and storage/privacy controls. |
 | **About** | Version, platform, encryption status, paths, compatibility, and the full privacy disclosure. |
 
-Usage tracking starts with this update. Chat/Studio turns, Worker model calls and
+Chat/Studio turns, Worker model calls and
 reported terminal API calls are counted separately; missing provider token reports
 are not estimated. Terminals launched by PrAImate support local usage collection
 for Codex, Claude Code/OpenClaude, Copilot and OpenCode/PrAImate Code. PrAImate CLI
@@ -273,7 +273,8 @@ result is always reviewable as `agent.yaml` plus an optional `runtime.json`.
 
 Agents with knowledge, requirements, or runtime capabilities are exported as
 `.praimate-agent` packs. The pack contains `agent.yaml`, optional
-`runtime.json`, `knowledge/**`, and `requirements/**`. Import validates and
+`runtime.json`, `knowledge/**`, `requirements/**` and any locked skill bundles.
+Import validates and
 stages the complete pack before replacing live data. Agents without a runtime
 manifest keep the existing native CLI behavior.
 
@@ -313,11 +314,11 @@ into a project are not automatically registered or approved by PrAImate.
 External MCP connections use servers you configure or install locally:
 
 - **stdio** servers run a local command or container;
-- **HTTP** servers point to an endpoint you control;
-- environment values are stored in the encrypted database;
-- servers can be edited after creation;
-- enabled servers are selected per chat, or referenced by an agent's
-  `mcp_servers` YAML field.
+- **HTTP** servers use Streamable HTTP, and **SSE** servers use the legacy
+  server-sent events transport;
+- HTTP headers and environment values are stored in the encrypted database;
+- select enabled servers in chat, Code and Studio settings, or reference their
+  IDs in an agent's `mcp_servers` YAML field. See the [MCP guide](docs/GUIDE.md#mcp).
 
 The local catalogue lists locally launched utilities. PrAImate also supplies
 its internal skills integration: native chats use core skill tools, while
@@ -328,10 +329,11 @@ compatible external adapters receive the embedded skills MCP integration.
 When an HTTPS host uses a private/self-signed certificate, **Test connection**
 offers an explicit confirmation showing its SHA-256 fingerprint and expiry.
 Accepted certificates are stored in the encrypted database and trusted only for
-that HTTPS host and port; hostname and expiry verification remain enabled.
-Discovery and PrAImate's native model requests use this exception. A changed
-certificate needs another confirmation. **Remove certificate exception** restores
-system trust. Third-party CLIs retain their own TLS configuration.
+that HTTPS origin. Discovery, native model requests and PrAImate-managed
+OpenCode and PrAImate Code routes use the same certificate verifier. It can
+retrieve a missing intermediate when the chain leads to an already trusted
+root. For a private CA, review and trust its public certificate explicitly in
+Host Settings. [Local endpoint certificate guide](docs/cli-integrations.md#self-signed-local-endpoints-in-praimate-code)
 
 The Local LLM page accepts Ollama, vLLM, GPUStack, LiteLLM, llama.cpp,
 LocalAI, and similar OpenAI-compatible endpoints.
@@ -472,9 +474,11 @@ asset matrix and checksum process.
 | [Full guide](docs/GUIDE.md) | Installation, every GUI page, storage, privacy, agents, skills, MCP, local LLMs, sessions, backup, and deletion. |
 | [PrAImate CLI](docs/native-cli.md) | Terminal commands, local model context, tools, skills, sessions and attachments. |
 | [Assistant and Voice](docs/assistant-voice.md) | Optional desktop assistant, permissions, Worker delegation, local dictation and SHA-256 verified model distribution. |
-| [Workers](docs/WORKERS.md) | Three-tier profiles, delegation, saved runs, execution limits and verification boundaries. |
+| [Workers](docs/WORKERS.md) | Hierarchical delegation, parallel task graphs, live monitoring, retries and change review. |
 | [Agent knowledge](docs/KNOWLEDGE.md) | Built-in retrieval, optional local/CLI enrichment and remote knowledge API. |
 | [Agent creation manual](docs/AGENT_GUIDE.md) | Create, configure, test, package, and share agents; complete `praimate.agent/v1` YAML reference. |
+| [CLI agent API](docs/CLI_AGENT_API.md) | Run agents and named workflows from scripts with JSON, events and durable run IDs. |
+| [CLI integrations](docs/cli-integrations.md) | CLI model routing, certificate trust, MCP launch behavior and usage reporting. |
 | [Workpath quickstart](docs/QUICKSTART.md) | Create and compile a workpath with `wpc`. |
 | [Workpath schema](docs/SCHEMA.md) | Source files, imports, hooks, tools, and subagents. |
 | [Compile targets](docs/TARGETS.md) | Files produced for each `wpc` target. |

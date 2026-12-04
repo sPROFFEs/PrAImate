@@ -249,6 +249,17 @@ On machines with Desktop and Server installed separately, check the executable
 path before updating. For the maintenance CLI, invoke the `praimate` binary in
 the intended installation directory. Each installation keeps its own edition.
 
+### Project folders and detached sessions
+
+The local Server GUI opens the operating system's folder picker. In a browser
+or the Android app, **Browse…** opens the **Server folder** picker for
+administrators. It lists directories on the Server host. An absolute path can
+also be entered directly when the device can create projects or sessions.
+
+**Detach** opens a native window in the local GUI and a new tab in a browser.
+Allow pop-ups for the Server origin if the browser blocks it. On Android,
+session navigation stays in the app.
+
 ## API contract (protocol 2)
 
 `GET /v1/discovery` identifies the server and protocol without profile data.
