@@ -36,6 +36,7 @@ import (
 	"strings"
 
 	"github.com/sPROFFEs/PrAImate/internal/appdata"
+	"github.com/sPROFFEs/PrAImate/internal/installer"
 	"golang.org/x/sys/cpu"
 )
 
@@ -82,7 +83,10 @@ func (a *execAdapter) ManagedSafeMode() bool { return a.managedSafe }
 // resolveBin locates the adapter's binary: a compatible Code sidecar first,
 // followed by extraDirs and PATH.
 func (a *execAdapter) resolveBin() (string, error) {
-	if a.bin == "praimate-code" && a.bundledCodeDir != "" {
+	if a.bin == "praimate-code" {
+		if path := installer.ActivePraimateCodePackage(); path != "" {
+			return path, nil
+		}
 		if path := bundledPraimateCodeBinary(a.bundledCodeDir, runtime.GOARCH == "amd64" && !cpu.X86.HasAVX2); path != "" {
 			return path, nil
 		}

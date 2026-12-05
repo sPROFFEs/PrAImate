@@ -13,22 +13,23 @@ import (
 	"sync"
 	"time"
 
-	wruntime "github.com/wailsapp/wails/v2/pkg/runtime"
-
 	"github.com/sPROFFEs/PrAImate/internal/installer"
 	"github.com/sPROFFEs/PrAImate/internal/launcher"
 	"github.com/sPROFFEs/PrAImate/internal/studio"
+	wruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
 // CLIBackend is one wrapped CLI with its detection status.
 type CLIBackend struct {
-	ID          string `json:"id"`
-	Label       string `json:"label"`
-	Binary      string `json:"binary"`
-	Installed   bool   `json:"installed"`
-	Version     string `json:"version,omitempty"`
-	ProbeError  string `json:"probeError,omitempty"`
-	InstallHint string `json:"installHint,omitempty"`
+	SupportedVersion string `json:"supportedVersion,omitempty"`
+	Source           string `json:"source,omitempty"`
+	ID               string `json:"id"`
+	Label            string `json:"label"`
+	Binary           string `json:"binary"`
+	Installed        bool   `json:"installed"`
+	Version          string `json:"version,omitempty"`
+	ProbeError       string `json:"probeError,omitempty"`
+	InstallHint      string `json:"installHint,omitempty"`
 }
 
 // ListCLIBackends detects every known CLI (8s probe each, parallel via
@@ -40,7 +41,15 @@ func (a *App) ListCLIBackends() ([]CLIBackend, error) {
 	detected := launcher.DetectAgents(ctx)
 	out := make([]CLIBackend, 0, len(detected))
 	for _, ag := range detected {
+		var source, supported string
+		if ag.ID == launcher.AgentPraimateCode {
+			supported = installer.SupportedPackageVersion(installer.ToolPraimateCode)
+			if _, pkg, err := installer.CurrentManagedPackage(installer.ToolPraimateCode); err == nil && ag.Binary == installer.ActivePraimateCodePackage() {
+				source = pkg.Source
+			}
+		}
 		out = append(out, CLIBackend{
+			SupportedVersion: supported, Source: source,
 			ID:          string(ag.ID),
 			Label:       ag.Label,
 			Binary:      ag.Binary,
@@ -156,13 +165,16 @@ func (e *installError) Error() string {
 // ManagedTool mirrors installer.Tool for the CLIs tab's tools section.
 // praimate-code is excluded — it has its own dedicated row.
 type ManagedTool struct {
-	ID          string `json:"id"`
-	Label       string `json:"label"`
-	Binary      string `json:"binary"`
-	Installed   bool   `json:"installed"`
-	Version     string `json:"version,omitempty"`
-	InstallHint string `json:"installHint,omitempty"`
-	ProbeError  string `json:"probeError,omitempty"`
+	MCPState         string `json:"mcpState,omitempty"`
+	SupportedVersion string `json:"supportedVersion,omitempty"`
+	Source           string `json:"source,omitempty"`
+	ID               string `json:"id"`
+	Label            string `json:"label"`
+	Binary           string `json:"binary"`
+	Installed        bool   `json:"installed"`
+	Version          string `json:"version,omitempty"`
+	InstallHint      string `json:"installHint,omitempty"`
+	ProbeError       string `json:"probeError,omitempty"`
 }
 
 // ListManagedTools detects the PrAImate-managed helper tools.
@@ -186,7 +198,20 @@ func (a *App) ListManagedTools() ([]ManagedTool, error) {
 				t.Version = status.Version
 			}
 		}
+		var mcpState string
+		if t.ID == installer.ToolREA || t.ID == installer.ToolScrapling {
+			mcpState = "Not registered"
+			if c, err := a.requireCore(); err == nil {
+				if server, err := c.GetMCPServer(ctx, "praimate-"+string(t.ID)); err == nil {
+					mcpState = "Disabled"
+					if server.Enabled {
+						mcpState = "Enabled"
+					}
+				}
+			}
+		}
 		out = append(out, ManagedTool{
+			SupportedVersion: installer.SupportedPackageVersion(t.ID), Source: t.Source, MCPState: mcpState,
 			ID: string(t.ID), Label: t.Label, Binary: t.Binary,
 			Installed: t.Available, Version: t.Version, InstallHint: t.InstallHint, ProbeError: t.ProbeError,
 		})
@@ -227,19 +252,10 @@ func (a *App) InstallManagedTool(tool, methodID string) error {
 				refreshManagedPaths()
 				return err
 			}
-			if tool == string(installer.ToolREA) {
-				c, err := a.requireCore()
-				if err != nil {
-					return err
-				}
-				if err := installer.Run(ctx, m, w, w); err != nil {
-					return err
-				}
-				if err := c.RegisterManagedREA(ctx); err != nil {
-					return fmt.Errorf("REA installed, but MCP registration failed: %w", err)
-				}
-				fmt.Fprintln(w, "✓ REA is available in the PrAImate MCP catalogue.")
-				return nil
+			if tool == string(installer.ToolREA) || tool == string(installer.ToolScrapling) {
+				return a.runManagedPackageMCP(ctx, installer.ToolID(tool), w, func(opts installer.PackageOptions) error {
+					return installer.RunWithOptions(ctx, m, installer.RunOptions{Package: opts}, w, w)
+				})
 			}
 			err := installer.Run(ctx, m, w, w)
 			refreshManagedPaths()
@@ -247,4 +263,59 @@ func (a *App) InstallManagedTool(tool, methodID string) error {
 		}
 	}
 	return errUnknownMethod(tool, methodID)
+}
+
+func (a *App) PickToolPackage() (string, error) {
+	return wruntime.OpenFileDialog(a.ctx, wruntime.OpenDialogOptions{Title: "Select a verified PrAImate tool package"})
+}
+
+func (a *App) InstallLocalToolPackage(tool string, path string) error {
+	if path == "" {
+		return fmt.Errorf("select a package file")
+	}
+	return a.manageToolPackage(installer.ToolID(tool), path, false)
+}
+
+func (a *App) RollbackToolPackage(tool string) error {
+	return a.manageToolPackage(installer.ToolID(tool), "", true)
+}
+
+func (a *App) manageToolPackage(id installer.ToolID, path string, rollback bool) error {
+	ctx, cancel := context.WithTimeout(a.ctx, 15*time.Minute)
+	defer cancel()
+	w := installLogWriter{ctx: a.ctx, cli: string(id)}
+	apply := func(opts installer.PackageOptions) error {
+		if rollback {
+			return installer.RollbackManagedPackage(ctx, id, opts.Verify)
+		}
+		opts.FromFile = path
+		return installer.InstallManagedPackage(ctx, id, opts, w)
+	}
+	if id == installer.ToolREA || id == installer.ToolScrapling {
+		return a.runManagedPackageMCP(ctx, id, w, apply)
+	}
+	return apply(installer.PackageOptions{})
+}
+
+func (a *App) runManagedPackageMCP(ctx context.Context, id installer.ToolID, w installLogWriter, apply func(installer.PackageOptions) error) error {
+	c, err := a.requireCore()
+	if err != nil {
+		return err
+	}
+	err = apply(installer.PackageOptions{Verify: func(ctx context.Context, dir string) error {
+		return c.CheckManagedMCPCandidate(ctx, id, dir)
+	}})
+	if err != nil {
+		return err
+	}
+	if id == installer.ToolREA {
+		err = c.RegisterManagedREA(ctx)
+	} else {
+		err = c.RegisterManagedScrapling(ctx)
+	}
+	if err != nil {
+		return fmt.Errorf("%s installed, but MCP registration failed: %w", id, err)
+	}
+	fmt.Fprintf(w, "✓ %s MCP connection verified and registered\n", id)
+	return nil
 }

@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "id": "scrapling",
+  "name": "Scrapling",
+  "version": "0.5.2",
+  "runtime_version": "0.5.2",
+  "package_revision": 1,
+  "source": {
+    "upstream": "https://github.com/D4Vinci/Scrapling",
+    "upstream_commit": "e00416f065f4793e2f2f01a48b2c8787560fbdda",
+    "vendor_branch": "vendor/scrapling",
+    "vendor_tag": "vendor/scrapling/v0.5.2",
+    "vendor_commit": "8a6c56641744e139e00e4d96eb664d87d555e6da"
+  },
+  "license": "BSD-3-Clause",
+  "distribution": {
+    "repository": "sPROFFEs/PrAImate",
+    "release_tag": "tool-scrapling-v0.5.2-r1"
+  },
+  "platforms": {
+    "linux-amd64": {
+      "name": "praimate-scrapling-0.5.2-linux-amd64.tar.gz",
+      "size": 330268052,
+      "sha256": "e6ec6bb60da70d956d4042c4b7bb4444b7fad72ab66bba346ea22cd7086c3408",
+      "format": "tar.gz",
+      "entry": "python-runtime/bin/python3.12"
+    }
+  },
+  "runtime": "3.12.12",
+  "mcp_id": "praimate-scrapling"
+}

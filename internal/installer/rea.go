@@ -28,11 +28,12 @@ await import('./node_modules/rea-agents/scripts/rea.mjs')
 var reaInstallMu sync.Mutex
 
 func reaMethod() Method {
+	reaPinnedVersion := SupportedPackageVersion(ToolREA)
 	return Method{
-		ID: "npm", Label: "Install the latest stable REA into PrAImate",
-		Command:       "npm install --ignore-scripts --engine-strict " + reaRegistry + " " + reaPackage + "@latest",
-		ManagedPrefix: string(ToolREA), ManagedPrefixPkg: reaPackage + "@latest",
-		Recommended: true, Prereqs: []string{"node", "npm"},
+		ID: "npm", Label: "Install pinned REA from npm (explicit upstream fallback)",
+		Command:       "npm install --ignore-scripts --engine-strict " + reaRegistry + " " + reaPackage + "@" + reaPinnedVersion,
+		ManagedPrefix: string(ToolREA), ManagedPrefixPkg: reaPackage + "@" + reaPinnedVersion,
+		Prereqs: []string{"node", "npm"},
 	}
 }
 
@@ -59,6 +60,13 @@ func findREANode() (string, error) {
 // REAMCPCommand returns the stable stdio launch spec for the managed install.
 // An absolute Node path avoids relying on the CLI's own PATH or npm shims.
 func REAMCPCommand() (string, string, error) {
+	if dir, _, err := CurrentManagedPackage(ToolREA); err == nil {
+		node, args, err := PackagedMCPCommand(ToolREA, dir)
+		if err != nil {
+			return "", "", err
+		}
+		return node, args[0], nil
+	}
 	dir, err := reaDirectory()
 	if err != nil {
 		return "", "", err
@@ -72,6 +80,10 @@ func REAMCPCommand() (string, string, error) {
 }
 
 func detectREA(ctx context.Context, tool *Tool) {
+	if dir, pkg, err := CurrentManagedPackage(ToolREA); err == nil {
+		detectPackagedMCP(ctx, tool, dir, pkg)
+		return
+	}
 	dir, err := reaDirectory()
 	if err != nil || !fileExists(reaCLI(dir)) {
 		return
@@ -108,6 +120,7 @@ func stagedREAVersion(dir string) (string, error) {
 }
 
 func installREA(ctx context.Context, stdout, stderr io.Writer) error {
+	reaPinnedVersion := SupportedPackageVersion(ToolREA)
 	reaInstallMu.Lock()
 	defer reaInstallMu.Unlock()
 	node, err := findREANode()
@@ -147,15 +160,18 @@ func installREA(ctx context.Context, stdout, stderr io.Writer) error {
 		}
 		npm, npmArgs = node, []string{npmScript}
 	}
-	fmt.Fprintln(stdout, "Installing the latest stable REA from npm…")
+	fmt.Fprintln(stdout, "Installing pinned REA from npm…")
 	args := append(npmArgs, "install", "--global=false", "--ignore-scripts", "--engine-strict", "--no-audit", "--no-fund",
-		"--prefer-online", "--offline=false", reaRegistry, "--prefix", candidate, "--save-exact", reaPackage+"@latest")
+		"--prefer-online", "--offline=false", reaRegistry, "--prefix", candidate, "--save-exact", reaPackage+"@"+reaPinnedVersion)
 	if err := runToolCommand(ctx, stdout, stderr, candidate, nil, npm, args...); err != nil {
 		return err
 	}
 	expected, err := stagedREAVersion(candidate)
 	if err != nil {
 		return err
+	}
+	if expected != reaPinnedVersion {
+		return fmt.Errorf("verify installed REA: expected %s, got package %s", reaPinnedVersion, expected)
 	}
 	version, err := probeToolVersion(ctx, node, reaCLI(candidate))
 	if err != nil {

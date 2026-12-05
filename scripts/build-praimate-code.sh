@@ -12,36 +12,37 @@
 # binary and writes a NOTICE recording the upstream source + commit.
 # Do NOT remove those. We rebrand the product NAME, not the attribution.
 #
-# Requires: bun (>=1.3), ~8GB disk, network (bun pulls the JS dep tree).
-# The OpenCode SOURCE is vendored in-repo (third_party/opencode), so no
-# git clone of upstream is needed — bun install fetches node_modules from
-# npm, reproducible from the committed bun.lock.
+# Requires: the Bun version in the manifest, available scratch space, and build dependencies.
+# The compiler uses a pinned PrAImate vendor snapshot. Bun resolves
+# dependencies using the snapshot's lockfile.
 #
 # Usage:
 #   scripts/build-praimate-code.sh                 # native target → dist/<triplet>/
 #   OUT=/some/dir scripts/build-praimate-code.sh    # custom output dir
 #   OPENCODE_SRC=/path/to/opencode scripts/build-praimate-code.sh  # source override
-#   OPENCODE_REF=v1.17.4 scripts/build-praimate-code.sh  # clone this ref instead of vendored
 #   PRAIMATE_CODE_TARGET=windows-amd64 scripts/build-praimate-code.sh
 #   BASELINE=1 scripts/build-praimate-code.sh       # no-AVX2 build → praimate-code-baseline
+#   BASELINE=both scripts/build-praimate-code.sh    # both x64 binaries
 #
-# BASELINE builds: Bun's default x64 binaries require AVX2; on older
-# CPUs and VMs without AVX2 passthrough they crash with an illegal
-# instruction (0xc000001d on Windows). BASELINE=1 compiles upstream's
-# "-baseline" target instead — the installer downloads that asset when
-# it detects a no-AVX2 host. Only meaningful on x64.
+# Bun 1.4 builds all x64 release binaries for baseline CPUs. Keep the
+# `-baseline` name for existing installers on x64 hosts without AVX2.
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
 REPO_ROOT="$(pwd)"
 
-# Vendored OpenCode source (pristine mirror at the pinned ref). See
-# third_party/README.md. OPENCODE_REF, when set, falls back to cloning
-# that ref from upstream instead — used to bump/re-vendor.
-VENDORED_OPENCODE="$REPO_ROOT/third_party/opencode"
-OPENCODE_REF="${OPENCODE_REF:-}"
-OPENCODE_URL="https://github.com/sst/opencode"
-export OPENCODE_VERSION="${OPENCODE_VERSION:-1.18.1}"
+if [ -n "${OPENCODE_REF:-}" ]; then
+  echo "Use scripts/update-praimate-code.sh to prepare an explicit vendor snapshot" >&2
+  exit 2
+fi
+read -r upstream source_tag source_commit runtime_version bun_version < <(python3 -c '
+import json
+with open("internal/installer/manifests/praimate-code.json") as f:
+    m=json.load(f)
+s=m["source"]
+print(s["upstream"], s["vendor_tag"], s["vendor_commit"], m["runtime_version"], m.get("runtime", "1.4.4"))
+')
+export OPENCODE_VERSION="${OPENCODE_VERSION:-$runtime_version}"
 export OPENCODE_CHANNEL="${OPENCODE_CHANNEL:-latest}"
 
 NATIVE_GOOS="$(go env GOOS 2>/dev/null || uname -s | tr '[:upper:]' '[:lower:]')"
@@ -58,6 +59,10 @@ EXT=""
 [ "$GOOS" = "windows" ] && EXT=".exe"
 
 command -v bun >/dev/null 2>&1 || { echo "error: bun not found on PATH (install from https://bun.sh)"; exit 1; }
+if [ "$(bun --version)" != "$bun_version" ]; then
+  echo "error: PrAImate Code $runtime_version requires Bun $bun_version" >&2
+  exit 1
+fi
 
 # Exercise the actual Bun transport on the Linux release host, where OpenSSL
 # is available for ephemeral CA fixtures. Other targets use the same helper.
@@ -81,7 +86,7 @@ resolve_work_parent() {
 
 require_work_space() {
   local dir="$1"
-  local min_kib=$((8 * 1024 * 1024))
+  local min_kib=$((4 * 1024 * 1024))
   local avail_kib
   avail_kib="$(df -Pk "$dir" | awk 'NR==2 {print $4}')"
   if [ -n "$avail_kib" ] && [ "$avail_kib" -lt "$min_kib" ]; then
@@ -110,24 +115,16 @@ echo "→ scratch dir: $WORK"
 
 # bun install mutates the tree, so always build from a scratch copy —
 # never touch the committed vendored source in place.
-if [ -n "$OPENCODE_REF" ]; then
-  echo "→ cloning OpenCode $OPENCODE_REF (override) into $WORK"
-  git clone --depth 1 --branch "$OPENCODE_REF" "$OPENCODE_URL" "$SRC" 2>&1 | tail -2
-elif [ -d "${OPENCODE_SRC:-$VENDORED_OPENCODE}" ]; then
-  SRC_DIR="${OPENCODE_SRC:-$VENDORED_OPENCODE}"
-  echo "→ using vendored OpenCode source: $SRC_DIR"
-  cp -a "$SRC_DIR" "$SRC"
-  # Drop any stray node_modules from a prior local build so bun installs clean.
-  find "$SRC" -name node_modules -type d -prune -exec rm -rf {} + 2>/dev/null || true
-  # OpenCode's build.ts calls `git branch --show-current` to pick a
-  # release channel. The vendored source has no .git (it's a stripped
-  # mirror), so init a throwaway repo in the scratch copy to make that
-  # command succeed — exactly what a fresh clone would have provided.
-  git init -q "$SRC" 2>/dev/null || true
+if [ -n "${OPENCODE_SRC:-}" ]; then
+  echo "→ using explicit developer source tree: $OPENCODE_SRC"
+  cp -a "$OPENCODE_SRC" "$SRC"
+  find "$SRC" -name node_modules -type d -prune -exec rm -rf {} +
 else
-  echo "error: no vendored OpenCode at $VENDORED_OPENCODE and no OPENCODE_REF set" >&2
-  exit 1
+  fallback=()
+  if [ "${PRAIMATE_REQUIRE_VENDOR:-0}" != 1 ]; then fallback=(--bundled-fallback); fi
+  bash "$REPO_ROOT/scripts/vendor-tool.sh" export praimate-code "$SRC" "${fallback[@]}"
 fi
+git init -q "$SRC"
 
 # The vendored app/public directory is expected to contain copies of the
 # shared UI favicon and social-preview assets. Some archive tools preserve
@@ -146,17 +143,21 @@ restore_app_public_assets() {
     favicon-v3.ico favicon-v3.svg favicon.ico favicon.svg \
     site.webmanifest web-app-manifest-192x192.png web-app-manifest-512x512.png
   do
-    install -m 0644 "$favicon/$asset" "$public/$asset"
+    if [ ! -f "$public/$asset" ] || [ -L "$public/$asset" ]; then
+      install -m 0644 "$favicon/$asset" "$public/$asset"
+    fi
   done
   for asset in social-share.png social-share-zen.png; do
-    install -m 0644 "$images/$asset" "$public/$asset"
+    if [ ! -f "$public/$asset" ] || [ -L "$public/$asset" ]; then
+      install -m 0644 "$images/$asset" "$public/$asset"
+    fi
   done
 }
 
 restore_app_public_assets
 
 echo "→ bun install (this is the heavy step)"
-( cd "$SRC" && bun install )
+( cd "$SRC" && bun install --frozen-lockfile )
 
 # --- Rebrand pass (name-level, functionally safe) ----------------------
 # We rename the produced binary and replace the most visible product
@@ -165,9 +166,7 @@ echo "→ bun install (this is the heavy step)"
 # server's API contracts — a blind global rename would break the build
 # and the agent. Deeper cosmetic rebranding is incremental follow-up.
 echo "→ applying name-level rebrand"
-bash "$REPO_ROOT/scripts/praimate-code-rebrand.sh" "$SRC" || {
-  echo "  (rebrand pass skipped/failed; continuing with upstream branding)" >&2
-}
+bash "$REPO_ROOT/scripts/praimate-code-rebrand.sh" "$SRC"
 
 # Runtime and TLS support are required patches, separate from cosmetic rebranding.
 # Fail if upstream changed the transport rather than shipping ignored consent.
@@ -175,56 +174,43 @@ bun "$REPO_ROOT/scripts/praimate-code-runtime.mjs" "$SRC"
 bun "$REPO_ROOT/scripts/praimate-code-tls.mjs" "$SRC"
 
 BASELINE="${BASELINE:-0}"
-BUILD_FLAGS="--single --target=$GOOS-$GOARCH"
-OUTNAME="praimate-code$EXT"
-if [ "$BASELINE" = 1 ]; then
-  BUILD_FLAGS="--single --target=$GOOS-$GOARCH --baseline"
-  OUTNAME="praimate-code-baseline$EXT"
-fi
-
-if [ "$BASELINE" = 1 ]; then
-  echo "→ building standalone binary ($GOOS-$GOARCH, baseline/no-AVX2 variant)"
-else
-  echo "→ building standalone binary ($GOOS-$GOARCH)"
-fi
-# --single restricts build.ts to the selected platform, so it doesn't
-# download a Bun runtime for every OS/arch (which is slow and fragile
-# over the network). Targets are built in separate runs.
-# With --baseline build.ts emits BOTH the default and the -baseline
-# target for this platform; the find below picks the right one.
-( cd "$SRC/packages/opencode" && bun run build $BUILD_FLAGS )
-
-# --baseline also emits a musl binary on Linux. Directory iteration order
-# cannot choose the ABI: Desktop's Linux release uses the native glibc target.
 BUN_ARCH="$GOARCH"
 [ "$GOARCH" = amd64 ] && BUN_ARCH=x64
-VARIANT="opencode-$GOOS-$BUN_ARCH"
-[ "$BASELINE" = 1 ] && VARIANT="$VARIANT-baseline"
-BUILT="$SRC/packages/opencode/dist/$VARIANT/bin/opencode$EXT"
+COMPILE_TARGET="$GOOS-$BUN_ARCH"
+case "$BASELINE:$GOARCH" in
+  0:*|both:amd64) OUTNAME="praimate-code$EXT" ;;
+  1:amd64) OUTNAME="praimate-code-baseline$EXT" ;;
+  *) echo "error: BASELINE must be 0, or 1 or both on amd64" >&2; exit 2 ;;
+esac
+
+echo "→ building standalone binary ($COMPILE_TARGET)"
+# The upstream builder verifies the versioned Bun runtime's archive hash.
+( cd "$SRC/packages/cli" && BUN_COMPILE_RELEASE="bun-v$bun_version" OPENCODE_TARGET="$COMPILE_TARGET" bun run build --skip-install )
+BUILT="$SRC/packages/cli/dist/cli-$COMPILE_TARGET/bin/opencode$EXT"
 if [ ! -f "$BUILT" ]; then
-  echo "error: expected built opencode variant is missing: $BUILT"
+  echo "error: expected compiled CLI is missing: $BUILT" >&2
   exit 1
 fi
 
-# --version does not initialize the prompt services. Verify a real completion
-# against an isolated local fixture before publishing a native compiled build.
+# Verify a real completion against an isolated fixture on native builds.
 bun "$REPO_ROOT/scripts/praimate-code/smoke.mjs" "$BUILT" "$TARGET"
-
 mkdir -p "$OUT"
 install -m 0755 "$BUILT" "$OUT/$OUTNAME"
+echo "✓ built $OUT/$OUTNAME"
+if [ "$BASELINE" = both ]; then
+  install -m 0755 "$BUILT" "$OUT/praimate-code-baseline$EXT"
+  echo "✓ created $OUT/praimate-code-baseline$EXT"
+fi
+
 cp "$SRC/LICENSE" "$OUT/PRAIMATE-CODE-LICENSE"
 cat > "$OUT/PRAIMATE-CODE-NOTICE" <<EOF
 PrAImate Code is a rebranded build of OpenCode.
 
-Upstream:  $OPENCODE_URL
-Pinned ref: ${OPENCODE_REF:-v1.17.20 (vendored in third_party/opencode)}
+Upstream:  $upstream
+Source:    ${OPENCODE_SRC:-$source_tag ($source_commit)}
 License:   MIT (see PRAIMATE-CODE-LICENSE)
 
 OpenCode is the work of its authors; PrAImate ships a version-pinned
 build under a different product name as permitted by the MIT license.
 The original copyright notice is retained in PRAIMATE-CODE-LICENSE.
 EOF
-
-echo
-echo "✓ built $OUT/$OUTNAME"
-ls -lh "$OUT/$OUTNAME"

@@ -479,6 +479,7 @@ asset matrix and checksum process.
 | [Agent creation manual](docs/AGENT_GUIDE.md) | Create, configure, test, package, and share agents; complete `praimate.agent/v1` YAML reference. |
 | [CLI agent API](docs/CLI_AGENT_API.md) | Run agents and named workflows from scripts with JSON, events and durable run IDs. |
 | [CLI integrations](docs/cli-integrations.md) | CLI model routing, certificate trust, MCP launch behavior and usage reporting. |
+| [Managed tools](docs/MANAGED-TOOLS.md) | REA, Scrapling, Graphify and PrAImate Code packages, offline installation, vendor snapshots and release maintenance. |
 | [Workpath quickstart](docs/QUICKSTART.md) | Create and compile a workpath with `wpc`. |
 | [Workpath schema](docs/SCHEMA.md) | Source files, imports, hooks, tools, and subagents. |
 | [Compile targets](docs/TARGETS.md) | Files produced for each `wpc` target. |

@@ -72,6 +72,7 @@ type Tool struct {
 	Available   bool
 	Version     string
 	ProbeError  string
+	Source      string
 }
 
 // KnownTools returns the static tool catalog. Availability is filled by
@@ -86,7 +87,11 @@ func KnownTools() []Tool {
 		},
 		{
 			ID: ToolREA, Label: "REA (local artifact analysis)", Binary: "rea",
-			InstallHint: "Install with Node.js and npm to use the local artifact analysis MCP in supported CLIs.",
+			InstallHint: "Install the pinned PrAImate package for the local artifact analysis MCP.",
+		},
+		{
+			ID: ToolScrapling, Label: "Scrapling (local web browser)", Binary: "scrapling",
+			InstallHint: "Install the pinned PrAImate package to read and render pages from supported CLIs.",
 		},
 		{
 			ID:          ToolGstack,
@@ -123,8 +128,17 @@ func DetectTools(ctx context.Context) []Tool {
 			detectREA(ctx, &tools[i])
 			continue
 		}
+		if tools[i].ID == ToolScrapling {
+			if dir, pkg, err := CurrentManagedPackage(ToolScrapling); err == nil {
+				detectPackagedMCP(ctx, &tools[i], dir, pkg)
+			}
+			continue
+		}
 		path, version, err := probeToolCandidates(ctx, toolCandidatePaths(tools[i].ID, tools[i].Binary))
 		if path != "" {
+			if dir, pkg, err := CurrentManagedPackage(tools[i].ID); err == nil && path == filepath.Join(dir, filepath.FromSlash(pkg.Entry)) {
+				tools[i].Source = pkg.Source
+			}
 			tools[i].Available = true
 			tools[i].Version = version
 			tools[i].Binary = path
@@ -301,7 +315,7 @@ func ManagedToolBinDir(name string) (string, error) {
 // that install — so an upstream change to graphify's CLI or output
 // layout can't break us. Bump only after re-verifying extract + query
 // + the graphify-out/ layout against the new version.
-const GraphifyPinnedVersion = "0.8.36"
+const GraphifyPinnedVersion = "0.9.127"
 
 // bundledGraphifyName is the file name of the self-contained graphify
 // binary PrAImate ships (PyInstaller-frozen, no Python needed). Lives in
@@ -348,8 +362,14 @@ func graphifyCandidates() []string {
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
+	if dir, pkg, err := CurrentManagedPackage(ToolGraphify); err == nil {
+		paths = append(paths, filepath.Join(dir, filepath.FromSlash(pkg.Entry)))
+	}
 	if bundled, err := BundledGraphifyPath(); err == nil {
 		paths = append(paths, bundled, filepath.Join(filepath.Dir(bundled), name))
+	}
+	if exe, err := os.Executable(); err == nil {
+		paths = append(paths, filepath.Join(filepath.Dir(exe), bundledGraphifyName()))
 	}
 	if binDir, err := ManagedToolBinDir("graphify"); err == nil {
 		paths = append(paths, filepath.Join(binDir, name))
@@ -417,7 +437,13 @@ func graphifyBundledMethod() *Method {
 // for a native download method. Not executed — Run dispatches on
 // DownloadAsset and downloads in-process via net/http.
 func assetDownloadDisplayCmd(asset, dest string) string {
-	return "download " + version.RepoURL + "/releases/download/<latest>/" + asset + " -> " + dest
+	tag := "<latest>"
+	if id := pinnedBinaryTool(asset); id != "" {
+		if manifest, err := readManagedManifest(id); err == nil {
+			tag = manifest.Distribution.Tag
+		}
+	}
+	return "download " + version.RepoURL + "/releases/download/" + tag + "/" + asset + " -> " + dest
 }
 
 // InstallBundledGraphify installs the standalone graphify build: a
@@ -510,12 +536,14 @@ func allToolMethods(tool ToolID, _ Action, current OS) []Method {
 			Command:          cmd,
 			ManagedPrefix:    "graphify",
 			ManagedPrefixPkg: pin,
-			Recommended:      len(methods) == 0,
+			Recommended:      false,
 			Prereqs:          []string{"uv"},
 		})
 		return methods
 	case ToolREA:
-		return []Method{reaMethod()}
+		return []Method{managedPackageMethod(ToolREA), reaMethod()}
+	case ToolScrapling:
+		return []Method{managedPackageMethod(ToolScrapling)}
 	case ToolGstack:
 		// gstack's upstream setup is a bash script that installs skills
 		// into whichever supported hosts it detects. The README's broad

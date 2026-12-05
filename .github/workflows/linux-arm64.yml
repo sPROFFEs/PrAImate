@@ -50,9 +50,14 @@ jobs:
           python-version: '3.13'
       - name: Verify publication contracts
         run: python3 ci/scripts/publish-linux-arm64_test.py
+      - name: Read Bun version from the tagged source
+        id: bun
+        working-directory: source
+        run: |
+          python3 -c 'import json; from pathlib import Path; p=Path("internal/installer/manifests/praimate-code.json"); print("version=" + (json.loads(p.read_text()).get("runtime", "latest") if p.is_file() else "latest"))' >> "$GITHUB_OUTPUT"
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: ${{ steps.bun.outputs.version }}
       - uses: astral-sh/setup-uv@v5
         with:
           version: latest

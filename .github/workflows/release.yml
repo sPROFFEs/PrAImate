@@ -37,6 +37,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Verify managed tool releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for tool in praimate-code graphify rea scrapling; do
+            python3 scripts/verify-managed-tools.py "$tool" --published
+          done
       - run: go test ./internal/studio ./cmd/praimate ./internal/installer
       - run: go test ./internal/core -run '^(TestRegisterManagedREAUsesSharedCatalogueAndPreservesDisabledState|TestManagedKnowledgeFallsBackWhenGraphifyQueryFails|TestNativeIdleTimeoutResetsOnActivity|TestNativeIdleTimeoutCutsSilentStream|TestNativeCompletionPreservesCallerDeadline)$'
       - run: go test ./internal/hosttls
@@ -95,7 +102,7 @@ jobs:
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: '1.4.4'
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v5

@@ -1,6 +1,25 @@
-import { readFileSync, writeFileSync, copyFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync, copyFileSync } from 'node:fs'
 import { resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
+
+const helper = resolve(dirname(fileURLToPath(import.meta.url)), 'praimate-code/host-tls.ts')
+const server = resolve(process.argv[2], 'packages/cli/src/server-process.ts')
+if (existsSync(server)) {
+  const start = '        {\n          app: {'
+  let contents = readFileSync(server, 'utf8').replace(/\r\n/g, '\n')
+  if (!contents.includes('praimate:host-tls')) {
+    if (contents.split(start).length !== 2) throw new Error('PrAImate TLS patch: OpenCode server options changed')
+    contents = 'import { hostTLS, hostCertificates } from "./praimate-host-tls"\n' + contents.replace(start,
+      '        {\n          // praimate:host-tls applies the approval to the exact HTTPS origin.\n' +
+      '          fetch: (input, init) => {\n' +
+      '            const trustedTLS = hostTLS(input, hostCertificates(process.env.PRAIMATE_HOST_TLS))\n' +
+      '            return fetch(input, trustedTLS ? { ...init, tls: trustedTLS, redirect: "manual" } : init)\n' +
+      '          },\n          app: {')
+    writeFileSync(server, contents)
+  }
+  copyFileSync(helper, resolve(dirname(server), 'praimate-host-tls.ts'))
+  process.exit(0)
+}
 
 const source = resolve(process.argv[2], 'packages/opencode/src/provider')
 const providerPath = resolve(source, 'provider.ts')
@@ -17,4 +36,4 @@ if (!provider.includes('praimate:host-tls')) {
     '            ...(trustedTLS ? { tls: trustedTLS, redirect: "manual" } : {}),')
   writeFileSync(providerPath, provider)
 }
-copyFileSync(resolve(dirname(fileURLToPath(import.meta.url)), 'praimate-code/host-tls.ts'), resolve(source, 'praimate-host-tls.ts'))
+copyFileSync(helper, resolve(source, 'praimate-host-tls.ts'))

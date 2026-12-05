@@ -130,12 +130,12 @@ build_one() {
   if [ "$WITH_CODE" = "1" ] && [ "$triplet" = "$NATIVE_TRIPLET" ]; then
     if command -v bun >/dev/null 2>&1; then
       echo "  + praimate-code (native, via build-praimate-code.sh)"
-      OUT="$out" bash scripts/build-praimate-code.sh
+      local code_baseline=0
+      if [ "$goarch" = "amd64" ]; then code_baseline=both; fi
+      BASELINE="$code_baseline" OUT="$out" bash scripts/build-praimate-code.sh
       # Copy for standalone release asset (names expected by tools.go)
       cp "$out/praimate-code$ext" "dist/praimate-code-$triplet$ext"
       if [ "$goarch" = "amd64" ]; then
-        echo "  + praimate-code-baseline (native, via build-praimate-code.sh)"
-        BASELINE=1 OUT="$out" bash scripts/build-praimate-code.sh
         cp "$out/praimate-code-baseline$ext" "dist/praimate-code-$triplet-baseline$ext"
       fi
     else
@@ -166,7 +166,7 @@ build_one() {
   mkdir -p "$out/docs"
   cp docs/ACTIVATION.md docs/TARGETS.md docs/SCHEMA.md docs/QUICKSTART.md \
     docs/GUIDE.md docs/AGENT_GUIDE.md docs/CLI_AGENT_API.md \
-    docs/native-cli.md docs/WORKERS.md docs/KNOWLEDGE.md docs/assistant-voice.md docs/RELEASE-GITHUB.md "$out/docs/"
+    docs/native-cli.md docs/WORKERS.md docs/KNOWLEDGE.md docs/MANAGED-TOOLS.md docs/assistant-voice.md docs/RELEASE-GITHUB.md "$out/docs/"
   mkdir -p "$out/docs/assets"
   cp docs/assets/monke-icon.png "$out/docs/assets/"
   mkdir -p "$out/examples"

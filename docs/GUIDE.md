@@ -503,20 +503,17 @@ The UI no longer shows a second duplicate item for a source-built copy.
 Detection resolves the installed binary regardless of whether it came from a
 release asset or a local source build.
 
-**Managed tools** also includes Graphify, gstack, ScrapeGraphAI and REA.
-Graphify prefers the bundled build when present and can also be installed with
-uv. ScrapeGraphAI uses a managed Python 3.12 environment. gstack needs Git, Bash
-and Bun and uses upstream setup to install its skills into supported hosts.
+**Managed tools** includes Graphify, gstack, ScrapeGraphAI, REA and Scrapling.
+Graphify prefers the bundled build when present and has an explicit pinned uv
+fallback. ScrapeGraphAI uses a managed Python 3.12 environment. gstack needs Git,
+Bash and Bun.
 
-Install **REA** here (or use `praimate --install-tool rea` with an unlocked
-profile). Each install or update stages npm's `rea-agents@latest`, checks that
-the installed version is stable and verifies it against your Node.js runtime
-before replacing the existing copy. After verifying the stdio connection,
-PrAImate adds **REA (local artifact analysis)** to **MCP**. Select it for a
-chat or agent, or use the existing enabled MCP selection when opening a new
-managed terminal. Reopen a terminal to reload its MCP configuration.
-The provided profile covers local artifacts and saved captures. On Server,
-installation and analysis run on the server host.
+REA and Scrapling can install from PrAImate's versioned packages. Verify,
+import and install a local package with **Import package…** or
+`praimate --install-tool TOOL --from-file PATH --offline`. Installation verifies
+the tool's stdio connection, registers it in MCP and preserves its enabled
+state across updates. Reopen a terminal to reload its MCP configuration.
+On Server, tools run on the server host. See the [Managed tools guide](MANAGED-TOOLS.md).
 
 ## Local LLM
 

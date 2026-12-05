@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build "praimate-graphify" — a self-contained, zero-dependency
-# standalone binary of graphify (graphifyy on PyPI, MIT-ish), the same
+# standalone binary of graphify (graphifyy on PyPI, Apache-2.0), the same
 # bundling model as PrAImate Code: ship a known-good build as a release
 # asset so our RAG feature keeps working even if the user's PATH
 # graphify changes/breaks or they don't have uv/Python.
@@ -20,18 +20,17 @@
 # Usage:
 #   scripts/build-graphify.sh                  # native target → dist/<triplet>/
 #   OUT=/some/dir scripts/build-graphify.sh    # custom output dir
-#   GRAPHIFY_PIN=0.8.36 scripts/build-graphify.sh   # install from PyPI instead of vendored source
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
 REPO_ROOT="$(pwd)"
 
-# Keep in sync with installer.GraphifyPinnedVersion.
-GRAPHIFY_PIN="${GRAPHIFY_PIN:-0.8.36}"
-# Vendored graphify source (the exact 0.8.36 sdist; see third_party/README.md).
-# Set GRAPHIFY_PIN to force a PyPI install of that version instead.
-VENDORED_GRAPHIFY="$REPO_ROOT/third_party/graphify"
-
+read -r GRAPHIFY_PIN SOURCE_TAG SOURCE_COMMIT < <(python3 -c '
+import json
+with open("internal/installer/manifests/graphify.json") as f:
+    m=json.load(f)
+print(m["version"], m["source"]["vendor_tag"], m["source"]["vendor_commit"])
+')
 GOOS="$(go env GOOS 2>/dev/null || uname -s | tr '[:upper:]' '[:lower:]')"
 GOARCH="$(go env GOARCH 2>/dev/null || echo amd64)"
 OUT="${OUT:-$REPO_ROOT/dist/$GOOS-$GOARCH}"
@@ -46,41 +45,36 @@ command -v uv >/dev/null 2>&1 || { echo "error: uv not found on PATH (install fr
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
+fallback=()
+if [ "${PRAIMATE_REQUIRE_VENDOR:-0}" != 1 ]; then fallback=(--bundled-fallback); fi
+bash "$REPO_ROOT/scripts/vendor-tool.sh" export graphify "$WORK/source" "${fallback[@]}"
 cd "$WORK"
 
-uv venv --python 3.13 .venv
+uv venv --python 3.13.9 .venv
 # shellcheck disable=SC1091
 if [ -f .venv/bin/activate ]; then
   . .venv/bin/activate
 elif [ -f .venv/Scripts/activate ]; then
   . .venv/Scripts/activate
 fi
-# Prefer the vendored source so the build is self-contained re: graphify
-# itself (its own deps still resolve from PyPI). Falls back to PyPI when
-# the vendored tree is absent or GRAPHIFY_PIN is overridden explicitly.
-GRAPHIFY_TARGET="$VENDORED_GRAPHIFY[openai]"
-if command -v cygpath >/dev/null 2>&1; then
-  GRAPHIFY_TARGET="$(cygpath -w "$VENDORED_GRAPHIFY")[openai]"
-fi
-
-if [ -z "${GRAPHIFY_PIN_OVERRIDE:-}" ] && [ -d "$VENDORED_GRAPHIFY" ]; then
-  echo "→ freezing vendored graphify ($GRAPHIFY_TARGET) with PyInstaller"
-  uv pip install --index-url=https://pypi.org/simple/ "$GRAPHIFY_TARGET" pyinstaller || {
-    echo "→ falling back to PyPI graphifyy[openai]==$GRAPHIFY_PIN"
-    uv pip install --index-url=https://pypi.org/simple/ "graphifyy[openai]==$GRAPHIFY_PIN" pyinstaller
-  }
-else
-  echo "→ freezing graphifyy[openai]==$GRAPHIFY_PIN (PyPI) with PyInstaller"
-  uv pip install --index-url=https://pypi.org/simple/ "graphifyy[openai]==$GRAPHIFY_PIN" pyinstaller
-fi
+# Install verified build dependencies, then the preserved source above.
+awk '/^[^#[:space:]]/ { skip = ($0 ~ /^graphifyy==/) } !skip' \
+  "$REPO_ROOT/scripts/managed-tools/graphify.lock" > dependencies.lock
+uv pip install --require-hashes --only-binary=:all: -r dependencies.lock
+uv pip install --no-deps --no-build-isolation ./source
 
 cat > entry.py <<'EOF'
+import os
 from graphify.__main__ import main
+
 if __name__ == "__main__":
+    # PyInstaller pins the seed at interpreter startup. Tell Graphify it
+    # already has one so it never restarts this executable as python -m.
+    os.environ.setdefault("PYTHONHASHSEED", "0")
     main()
 EOF
 
-pyinstaller --onefile --name praimate-graphify \
+pyinstaller --onefile --python-option hash_seed=0 --name praimate-graphify \
   --collect-all graphify --collect-submodules graphify \
   --collect-submodules openai \
   entry.py
@@ -94,15 +88,27 @@ if [ "$GOOS" != "windows" ]; then
     || { echo "error: frozen graphify failed its --version smoke test"; exit 1; }
 fi
 
+# Exercise the offline CLI path used for actual indexes. --version alone
+# does not exercise Graphify's deterministic restart or frozen grammars.
+mkdir smoke
+printf 'def praimate_fixture():\n    return "scope"\n' > smoke/source.py
+EXE="$PWD/$BUILT"
+(cd smoke && env -u PYTHONHASHSEED "$EXE" update . && "$EXE" query "praimate_fixture" --budget 512 > answer.txt)
+grep -Fq 'praimate_fixture' smoke/answer.txt
+
 mkdir -p "$OUT"
 cp -f "$BUILT" "$OUT/praimate-graphify$EXT"
 chmod 755 "$OUT/praimate-graphify$EXT" 2>/dev/null || true
+cp source/LICENSE "$OUT/PRAIMATE-GRAPHIFY-LICENSE"
+if [ -f source/LICENSE-MIT ]; then cp source/LICENSE-MIT "$OUT/PRAIMATE-GRAPHIFY-LEGACY-LICENSE"; fi
+if [ -f source/NOTICE ]; then cp source/NOTICE "$OUT/PRAIMATE-GRAPHIFY-UPSTREAM-NOTICE"; fi
 cat > "$OUT/PRAIMATE-GRAPHIFY-NOTICE" <<EOF
 praimate-graphify is a version-pinned, self-contained build of graphify
 (graphifyy on PyPI), redistributed by PrAImate so its RAG feature has a
 known-good fallback independent of the user's Python/uv/PATH.
 
 Pinned version: $GRAPHIFY_PIN
+Source: $SOURCE_TAG ($SOURCE_COMMIT)
 Built with PyInstaller (carries its own CPython + dependencies).
 
 graphify is the work of its authors; PrAImate ships a frozen build

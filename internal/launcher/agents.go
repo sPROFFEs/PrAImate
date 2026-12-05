@@ -194,6 +194,14 @@ func detectAgent(ctx context.Context, agent Agent) Agent {
 // detecting an agent: PATH first, then known install dirs as fallback.
 func candidatePaths(id AgentID, binary string) []string {
 	var paths []string
+	if id == AgentPraimateCode {
+		if path := installer.ActivePraimateCodePackage(); path != "" {
+			paths = append(paths, path)
+		}
+		if path := installer.BundledPraimateCodePackage(); path != "" {
+			paths = append(paths, path)
+		}
+	}
 	if p, err := exec.LookPath(binary); err == nil {
 		paths = append(paths, p)
 	}

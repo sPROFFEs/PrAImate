@@ -31,7 +31,9 @@ HOME_TSX="packages/tui/src/routes/home.tsx"
 #    bun's bundler, but live code survives — so the built binary carries
 #    a greppable "praimate:managed-build" marker that
 #    update-praimate-code.sh uses to verify the patch really applied.
-if [ -f "$APP_TSX" ] && grep -q 'installation.update-available", async (evt) => {' "$APP_TSX"; then
+if [ -f packages/cli/src/services/updater.ts ]; then
+  echo "    · updater managed by the CLI runtime patch"
+elif [ -f "$APP_TSX" ] && grep -q 'installation.update-available", async (evt) => {' "$APP_TSX"; then
   perl -0pi -e 's/(event\.on\("installation\.update-available", async \(evt\) => \{)/$1\n    if (true) return "praimate:managed-build"; \/\/ upstream update advisory disabled/' "$APP_TSX"
   echo "    · disabled update advisory"
 else
