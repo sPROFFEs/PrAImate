@@ -40,8 +40,8 @@ import json
 with open("internal/installer/manifests/praimate-code.json") as f:
     m=json.load(f)
 s=m["source"]
-print(s["upstream"], s["vendor_tag"], s["vendor_commit"], m["runtime_version"], m.get("runtime", "1.4.4"))
-')
+print(s["upstream"], s["vendor_tag"], s["vendor_commit"], m["runtime_version"], m["runtime"])
+' | tr -d '\r')
 export OPENCODE_VERSION="${OPENCODE_VERSION:-$runtime_version}"
 export OPENCODE_CHANNEL="${OPENCODE_CHANNEL:-latest}"
 
@@ -59,7 +59,7 @@ EXT=""
 [ "$GOOS" = "windows" ] && EXT=".exe"
 
 command -v bun >/dev/null 2>&1 || { echo "error: bun not found on PATH (install from https://bun.sh)"; exit 1; }
-if [ "$(bun --version)" != "$bun_version" ]; then
+if [ "$(bun --version | tr -d '\r')" != "$bun_version" ]; then
   echo "error: PrAImate Code $runtime_version requires Bun $bun_version" >&2
   exit 1
 fi
@@ -143,12 +143,14 @@ restore_app_public_assets() {
     favicon-v3.ico favicon-v3.svg favicon.ico favicon.svg \
     site.webmanifest web-app-manifest-192x192.png web-app-manifest-512x512.png
   do
-    if [ ! -f "$public/$asset" ] || [ -L "$public/$asset" ]; then
+    if [ -L "$public/$asset" ]; then unlink "$public/$asset"; fi
+    if [ ! -f "$public/$asset" ]; then
       install -m 0644 "$favicon/$asset" "$public/$asset"
     fi
   done
   for asset in social-share.png social-share-zen.png; do
-    if [ ! -f "$public/$asset" ] || [ -L "$public/$asset" ]; then
+    if [ -L "$public/$asset" ]; then unlink "$public/$asset"; fi
+    if [ ! -f "$public/$asset" ]; then
       install -m 0644 "$images/$asset" "$public/$asset"
     fi
   done

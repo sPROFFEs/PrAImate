@@ -13,7 +13,11 @@ set -euo pipefail
 
 case "$1" in
   --version)
-    printf '%s\n' "$PRAIMATE_TEST_BUN_VERSION"
+    if [ "${PRAIMATE_TEST_CRLF:-0}" = 1 ]; then
+      printf '%s\r\n' "$PRAIMATE_TEST_BUN_VERSION"
+    else
+      printf '%s\n' "$PRAIMATE_TEST_BUN_VERSION"
+    fi
     ;;
   install)
     if [ -n "${PRAIMATE_TEST_WORKSPACE_RECORD:-}" ]; then
@@ -81,7 +85,7 @@ printf '%s\n' "$2"
 EOF
 chmod +x "$TEST_TMP/bin/go" "$TEST_TMP/bin/cygpath"
 mkdir -p "$TEST_TMP/runner"
-PATH="$TEST_TMP/bin:$PATH" RUNNER_TEMP="$TEST_TMP/runner" \
+PATH="$TEST_TMP/bin:$PATH" RUNNER_TEMP="$TEST_TMP/runner" PRAIMATE_TEST_CRLF=1 \
   PRAIMATE_TEST_WORKSPACE_RECORD="$TEST_TMP/workspace" \
   PRAIMATE_BUILD_DIR='' XDG_CONFIG_HOME="$TEST_TMP/long-windows-user-config-directory" OUT="$TEST_TMP/windows-out" \
   bash "$REPO_ROOT/scripts/build-praimate-code.sh" >/dev/null
