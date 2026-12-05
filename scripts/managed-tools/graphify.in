@@ -1,0 +1,4 @@
+graphifyy[openai]==0.9.127
+pyinstaller==6.17.0
+setuptools==83.0.0
+wheel==0.45.1

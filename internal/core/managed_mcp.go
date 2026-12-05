@@ -310,6 +310,10 @@ func (c *protocolMCPClient) CallTool(ctx context.Context, name string, arguments
 			parts = append(parts, text)
 			continue
 		}
+		if kind, _ := content["type"].(string); kind == "image" || kind == "audio" {
+			parts = append(parts, "[MCP "+kind+" omitted in this text-only turn; request a text snapshot or extraction]")
+			continue
+		}
 		raw, _ := json.Marshal(content)
 		parts = append(parts, string(raw))
 	}

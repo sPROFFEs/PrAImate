@@ -18,6 +18,14 @@
   let cEnv = ''
   let cHeaders = ''
   let editingID = ''
+  const scraplingProfilePrefix = 'PRAIMATE_SCRAPLING_PROFILE='
+  $: scraplingProfile = cEnv.split(/\r?\n/).find(line => line.trim().startsWith(scraplingProfilePrefix))?.trim().slice(scraplingProfilePrefix.length) || 'reader'
+
+  function setScraplingProfile(profile) {
+    const lines = cEnv.split(/\r?\n/).filter(line => !line.trim().startsWith(scraplingProfilePrefix))
+    cEnv = [...lines.filter(line => line.trim()), scraplingProfilePrefix + profile].join('\n')
+  }
+
 
   // import JSON dialog
   let showImport = false
@@ -211,6 +219,15 @@
       <label class="lbl" for="mcp-headers" style="margin-top:8px">HTTP headers</label>
       <textarea id="mcp-headers" class="field mono" rows="3" bind:value={cHeaders} placeholder="Authorization: Bearer YOUR_TOKEN&#10;X-API-Key: YOUR_KEY" spellcheck="false"></textarea>
       <p class="card-sub">One Header: value per line. Headers are used by connection tests and supported CLIs, and stored in the encrypted local database.</p>
+    {/if}
+    {#if editingID === 'praimate-scrapling'}
+      <label class="lbl" for="scrapling-profile">Scrapling profile</label>
+      <select id="scrapling-profile" class="field" value={scraplingProfile} on:change={event => setScraplingProfile(event.currentTarget.value)}>
+        <option value="reader">Reader</option>
+        <option value="browser">Browser</option>
+        <option value="advanced">Advanced</option>
+      </select>
+      <p class="card-sub">For a private development site, set PRAIMATE_SCRAPLING_PRIVATE_ORIGINS to its exact HTTP(S) origin.</p>
     {/if}
     <label class="lbl" for="mcp-environment" style="margin-top:8px">Environment variables (KEY=VALUE per line)</label>
     <textarea id="mcp-environment" class="field mono" rows="3" bind:value={cEnv} placeholder="GITHUB_TOKEN=...&#10;API_KEY=..."></textarea>

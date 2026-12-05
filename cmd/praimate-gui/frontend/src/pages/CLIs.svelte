@@ -43,8 +43,8 @@
         ...installModal,
         status: 'success',
         path: detected.binary || '',
-        message: id === 'rea'
-          ? 'REA is registered in MCP. Select it for a chat or agent to analyse local artifacts.'
+        message: ['rea', 'scrapling'].includes(id)
+          ? 'The MCP connection was verified. Select it for a chat or agent.'
           : 'Installation complete. PATH was refreshed and the executable was detected.',
       }
       appendInstallLine(`✓ detected${detected.binary ? ` at ${detected.binary}` : ''}${detected.version ? ` · ${detected.version}` : ''}`)
@@ -98,7 +98,7 @@
       })
       return
     }
-    if ((methodID === 'npm' && t.id !== 'rea') || methodID === 'pnpm') {
+    if (methodID === 'npm' || methodID === 'pnpm' || (t.id === 'graphify' && methodID === 'uv')) {
       const ok = await showConfirm({
         title: 'Security Warning: Package Install',
         message: `npm/pnpm packages can execute code during installation via postinstall scripts.\n\nOnly install packages you trust.\n\nProceed with installing ${t.label}?`,
@@ -117,6 +117,24 @@
     } catch (e) {
       installModal = { ...installModal, status: 'error', message: String(e) }
       appendInstallLine(`✗ ${String(e)}`)
+    } finally {
+      installing = ''
+    }
+  }
+
+  async function applyPackage(item, kind, rollback = false) {
+    try {
+      const file = rollback ? '' : await api.pickToolPackage()
+      if (!rollback && !file) return
+      installing = item.id
+      log = []
+      installModal = { id: item.id, label: item.label, kind, status: 'running', lines: [], message: rollback ? 'Activating previous package…' : 'Verifying local package…' }
+      if (rollback) await api.rollbackToolPackage(item.id)
+      else await api.installLocalToolPackage(item.id, file)
+      await finishInstall(kind, item.id)
+    } catch (e) {
+      if (installModal?.id === item.id) installModal = { ...installModal, status: 'error', message: String(e) }
+      else error = String(e)
     } finally {
       installing = ''
     }
@@ -289,6 +307,11 @@
           {c.binary}{c.version ? ' · ' + c.version : ''}
           {#if c.probeError} · {c.probeError}{/if}
         </div>
+        {#if c.supportedVersion}
+          <div class="card-sub">Supported version {c.supportedVersion}{c.source ? ' · ' + c.source : ''}</div>
+          <button class="btn" disabled={installing !== ''} on:click={() => applyPackage(c, 'cli')}>Import package…</button>
+          {#if c.source}<button class="btn" disabled={installing !== ''} on:click={() => applyPackage(c, 'cli', true)}>Rollback</button>{/if}
+        {/if}
       </div>
       <button class="btn" class:primary={!c.installed} on:click={() => showMethods(c)}>
         {c.installed ? 'Update / reinstall…' : 'Install…'}
@@ -336,6 +359,12 @@
           </div>
           <div class="card-sub mono">{t.binary}{t.version ? ' · ' + t.version : ''}</div>
           {#if t.probeError}<div class="card-sub" role="status">{t.probeError}</div>{/if}
+          {#if t.supportedVersion}<div class="card-sub">Supported version {t.supportedVersion}{t.source ? ' · ' + t.source : ''}{t.mcpState ? ' · MCP ' + t.mcpState.toLowerCase() : ''}</div>{/if}
+          {#if t.supportedVersion}
+            <button class="btn" disabled={installing !== ''} on:click={() => applyPackage(t, 'tool')}>Import package…</button>
+            {#if t.source}<button class="btn" disabled={installing !== ''} on:click={() => applyPackage(t, 'tool', true)}>Rollback</button>{/if}
+          {/if}
+          {#if t.id === 'scrapling'}<div class="card-sub">Read and render pages. Configure the profile and private origins in MCP, then reopen active sessions.</div>{/if}
           {#if t.id === 'rea'}<div class="card-sub">Registers a local artifact analysis server in MCP. Reopen a managed session to use it with its MCP selection.</div>{/if}
           {#if t.id === 'graphify'}<div class="card-sub" style="font-size:11.5px; margin-top:2px">Knowledge-graph RAG engine for agents. Optional: extends the built-in RAG engine with semantic extraction and PDF/media support.</div>{/if}
         </div>

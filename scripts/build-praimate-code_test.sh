@@ -12,6 +12,9 @@ cat > "$TEST_TMP/bin/bun" <<'EOF'
 set -euo pipefail
 
 case "$1" in
+  --version)
+    printf '%s\n' "$PRAIMATE_TEST_BUN_VERSION"
+    ;;
   install)
     if [ -n "${PRAIMATE_TEST_WORKSPACE_RECORD:-}" ]; then
       printf '%s\n' "$PWD" > "$PRAIMATE_TEST_WORKSPACE_RECORD"
@@ -22,36 +25,18 @@ case "$1" in
     done
     ;;
   run)
-    grep -q 'praimate:host-tls' src/provider/provider.ts
-    test -f src/provider/praimate-host-tls.ts
-    target=''
-    baseline=0
-    for arg in "$@"; do
-      case "$arg" in
-        --target=*) target="${arg#--target=}" ;;
-        --baseline) baseline=1 ;;
-      esac
-    done
-    case "$target" in *-amd64) target="${target%-amd64}-x64" ;; esac
+    test "$BUN_COMPILE_RELEASE" = "bun-v$PRAIMATE_TEST_BUN_VERSION"
+    grep -q 'praimate:host-tls' src/server-process.ts
+    target="$OPENCODE_TARGET"
     ext=''
     case "$target" in windows-*) ext='.exe' ;; esac
-    mkdir -p "dist/opencode-$target/bin"
-    printf '%s\n' "$target" > "dist/opencode-$target/bin/opencode$ext"
-    chmod +x "dist/opencode-$target/bin/opencode$ext"
-    if [ "$baseline" = 1 ]; then
-      mkdir -p "dist/opencode-$target-baseline/bin"
-      printf '%s\n' "$target-baseline" > "dist/opencode-$target-baseline/bin/opencode$ext"
-      chmod +x "dist/opencode-$target-baseline/bin/opencode$ext"
-      case "$target" in
-        linux-*)
-          mkdir -p "dist/opencode-$target-baseline-musl/bin"
-          printf '%s\n' 'wrong-musl-ABI' > "dist/opencode-$target-baseline-musl/bin/opencode"
-          chmod +x "dist/opencode-$target-baseline-musl/bin/opencode"
-          ;;
-      esac
-    fi
+    mkdir -p "dist/cli-$target/bin"
+    printf '%s\n' "$target" > "dist/cli-$target/bin/opencode$ext"
+    chmod +x "dist/cli-$target/bin/opencode$ext"
+    mkdir -p dist/cli-linux-x64-baseline-musl/bin
+    printf '%s\n' 'wrong-musl-ABI' > dist/cli-linux-x64-baseline-musl/bin/opencode
     ;;
-  */praimate-code-tls.mjs)
+  */praimate-code-tls.mjs|*/praimate-code-runtime.mjs)
     exec node "$@"
     ;;
 esac
@@ -65,22 +50,20 @@ printf 'testfs 20971520 0 20971520 0%% /tmp\n'
 EOF
 chmod +x "$TEST_TMP/bin/df"
 
+export PRAIMATE_TEST_BUN_VERSION
+PRAIMATE_TEST_BUN_VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["runtime"])' "$REPO_ROOT/internal/installer/manifests/praimate-code.json")"
+
 PATH="$TEST_TMP/bin:$PATH" XDG_CONFIG_HOME="$TEST_TMP/config" OUT="$TEST_TMP/out" \
   bash "$REPO_ROOT/scripts/build-praimate-code.sh" >/dev/null
 
 test -x "$TEST_TMP/out/praimate-code"
 echo "praimate-code public assets: ok"
 
-# Upstream --baseline also emits a musl variant. Never select it for the
-# glibc release, even when directory iteration puts it before the native one.
-cat > "$TEST_TMP/bin/find" <<'EOF'
-#!/usr/bin/env bash
-/usr/bin/find "$@" | LC_ALL=C sort
-EOF
-chmod +x "$TEST_TMP/bin/find"
-PATH="$TEST_TMP/bin:$PATH" PRAIMATE_CODE_TARGET=linux-amd64 XDG_CONFIG_HOME="$TEST_TMP/config" OUT="$TEST_TMP/baseline-out" BASELINE=1 \
+# Bun 1.4's standard x64 binary is also the compatible baseline asset.
+PATH="$TEST_TMP/bin:$PATH" PRAIMATE_CODE_TARGET=linux-amd64 XDG_CONFIG_HOME="$TEST_TMP/config" OUT="$TEST_TMP/baseline-out" BASELINE=both \
   bash "$REPO_ROOT/scripts/build-praimate-code.sh" >/dev/null
-test "$(cat "$TEST_TMP/baseline-out/praimate-code-baseline")" = 'linux-x64-baseline'
+test "$(cat "$TEST_TMP/baseline-out/praimate-code")" = 'linux-x64'
+cmp "$TEST_TMP/baseline-out/praimate-code" "$TEST_TMP/baseline-out/praimate-code-baseline"
 echo "praimate-code baseline ABI selection: ok"
 
 cat > "$TEST_TMP/bin/go" <<'EOF'
@@ -103,6 +86,7 @@ PATH="$TEST_TMP/bin:$PATH" RUNNER_TEMP="$TEST_TMP/runner" \
   PRAIMATE_BUILD_DIR='' XDG_CONFIG_HOME="$TEST_TMP/long-windows-user-config-directory" OUT="$TEST_TMP/windows-out" \
   bash "$REPO_ROOT/scripts/build-praimate-code.sh" >/dev/null
 test -x "$TEST_TMP/windows-out/praimate-code.exe"
+test "$(cat "$TEST_TMP/windows-out/praimate-code.exe")" = 'windows-x64'
 workspace="$(cat "$TEST_TMP/workspace")"
 case "$workspace" in
   "$TEST_TMP/runner/"*) ;;

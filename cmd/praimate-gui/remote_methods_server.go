@@ -109,6 +109,8 @@ func (a *App) remoteMethods() *remote.Registry {
 	r.Register("api.InstallBundledGraphify", "admin", true, a.InstallBundledGraphify)
 	r.Register("api.InstallCLI", "admin", true, a.InstallCLI)
 	r.Register("api.InstallManagedTool", "admin", true, a.InstallManagedTool)
+	r.Register("api.InstallLocalToolPackage", "admin", true, a.InstallLocalToolPackage)
+	r.Register("api.RollbackToolPackage", "admin", true, a.RollbackToolPackage)
 	r.Register("api.InstallPraimateCode", "admin", true, a.InstallPraimateCode)
 	r.Register("api.InstalledSkillVersionsV2", "read", false, a.InstalledSkillVersionsV2)
 	r.Register("api.ListAgents", "read", false, a.ListAgents)

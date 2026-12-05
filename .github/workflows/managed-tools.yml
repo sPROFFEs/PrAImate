@@ -1,0 +1,143 @@
+name: Managed tool packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      tool:
+        description: Tool to build or publish
+        type: choice
+        options:
+          - praimate-code
+          - graphify
+          - rea
+          - scrapling
+        required: true
+      version:
+        description: Explicit source version from the checked-in manifest
+        type: string
+        required: true
+      artifact_run:
+        description: Completed build run ID to publish after reviewing and embedding its asset pin (blank builds only)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: managed-tools-${{ inputs.tool }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: inputs.artifact_run == ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      TOOL: ${{ inputs.tool }}
+      TOOL_VERSION: ${{ inputs.version }}
+      PRAIMATE_REQUIRE_VENDOR: '1'
+      OUT: ${{ github.workspace }}/dist/managed-tools
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.1'
+          cache: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        if: inputs.tool == 'rea'
+        with:
+          node-version: '24.22.1'
+      - uses: oven-sh/setup-bun@v2
+        if: inputs.tool == 'praimate-code'
+        with:
+          bun-version: '1.4.4'
+      - uses: astral-sh/setup-uv@v6
+        if: inputs.tool == 'graphify' || inputs.tool == 'scrapling'
+        with:
+          version: '0.9.14'
+          enable-cache: false
+      - name: Validate source and requested version
+        run: |
+          python3 -c 'import json,os; tool=os.environ["TOOL"]; assert json.load(open(f"internal/installer/manifests/{tool}.json"))["version"]==os.environ["TOOL_VERSION"]'
+          tag="refs/tags/vendor/$TOOL/v$TOOL_VERSION"
+          git fetch --no-tags origin "$tag:$tag"
+          python3 scripts/verify-managed-tools.py "$TOOL" --require-ref
+      - name: Check installer and build the selected tool
+        run: |
+          go test ./internal/installer
+          if [[ "$TOOL" == praimate-code || "$TOOL" == graphify ]]; then
+            binary_dir="$RUNNER_TEMP/managed-binary"
+            if [[ "$TOOL" == praimate-code ]]; then
+              BASELINE=both OUT="$binary_dir" bash scripts/build-praimate-code.sh
+              for binary in "$binary_dir"/praimate-code "$binary_dir"/praimate-code-baseline; do
+                PRAIMATE_TEST_OPENCODE_BINARY="$binary" PRAIMATE_TEST_CODE_BINARY="$binary" \
+                  go test ./internal/core -run '^(TestOpenCodeInstalledCompatibility|TestPraimateCodeInstalledHostTLS)$'
+              done
+              python3 scripts/package-managed-tool.py "$TOOL" "$binary_dir" "$OUT" --platform linux-amd64-baseline
+            else
+              OUT="$binary_dir" bash scripts/build-graphify.sh
+            fi
+            python3 scripts/package-managed-tool.py "$TOOL" "$binary_dir" "$OUT" --platform linux-amd64
+            cp "$binary_dir"/PRAIMATE-* "$OUT/"
+          else
+            bash "scripts/build-$TOOL.sh"
+          fi
+      - name: Generate candidate checksums
+        run: |
+          cd "$OUT"
+          sha256sum praimate-* > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: managed-${{ inputs.tool }}-linux-amd64
+          path: dist/managed-tools/
+          if-no-files-found: error
+
+  publish:
+    if: inputs.artifact_run != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    env:
+      TOOL: ${{ inputs.tool }}
+      TOOL_VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.artifact_run }}
+          github-token: ${{ github.token }}
+          name: managed-${{ inputs.tool }}-linux-amd64
+          path: candidate
+      - name: Publish only independently pinned artifacts
+        run: |
+          python3 -c 'import json,os; tool=os.environ["TOOL"]; assert json.load(open(f"internal/installer/manifests/{tool}.json"))["version"]==os.environ["TOOL_VERSION"]'
+          tag="$(python3 scripts/verify-managed-tools.py "$TOOL" --release-tag)"
+          [[ "$tag" == tool-"$TOOL"-v"$TOOL_VERSION"-r* ]]
+          platforms=(linux-amd64)
+          if [[ "$TOOL" == praimate-code ]]; then platforms+=(linux-amd64-baseline); fi
+          assets=()
+          for platform in "${platforms[@]}"; do
+            checksum="$(python3 scripts/verify-managed-tools.py "$TOOL" --assets candidate --platform "$platform")"
+            assets+=("candidate/${checksum##*  }")
+            printf '%s\n' "$checksum" >> SHA256SUMS
+          done
+          cp "internal/installer/manifests/$TOOL.json" tools-manifest.json
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "Release already exists. Verify its existing assets before retrying." >&2
+            exit 1
+          fi
+          gh release create "$tag" --draft --prerelease --latest=false --target "$GITHUB_SHA" \
+            --title "PrAImate managed $TOOL $TOOL_VERSION" --notes "Verified Linux amd64 managed tool package."
+          shopt -s nullglob
+          notices=(candidate/PRAIMATE-*)
+          gh release upload "$tag" "${assets[@]}" tools-manifest.json SHA256SUMS "${notices[@]}"
+          gh release edit "$tag" --draft=false --prerelease --latest=false

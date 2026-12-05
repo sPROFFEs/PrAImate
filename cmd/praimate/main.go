@@ -7,7 +7,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -73,8 +72,11 @@ func run(args []string) int {
 	checkUpdateFlag := flags.Bool("check-update", false, "check GitHub for a newer release and exit")
 	updateFlag := flags.Bool("update", false, "download and install the latest release, then exit")
 	yesFlag := flags.Bool("y", false, "auto-confirm the update prompt")
-	installTool := flags.String("install-tool", "",
-		"install a PrAImate-managed tool and exit (graphify, gstack, scrapegraph, rea, praimate-code)")
+	installTool := flags.String("install-tool", "", "install a managed tool (graphify, gstack, scrapegraph, rea, scrapling, praimate-code)")
+	rollbackTool := flags.String("rollback-tool", "", "activate the previous verified package")
+	offlineTool := flags.Bool("offline", false, "install a managed tool without downloading")
+	toolFile := flags.String("from-file", "", "install a managed tool from a local verified package")
+	upstreamTool := flags.Bool("upstream", false, "opt in to a pinned upstream fallback for REA or Graphify")
 	mergeMemory := flags.Bool("merge-memory", false,
 		"git merge driver hook for per-chat MEMORY.md files; not for direct use")
 	runAgent := flags.String("run-agent", "",
@@ -168,8 +170,15 @@ func run(args []string) int {
 	if *updateFlag {
 		return runUpdate(*yesFlag)
 	}
-	if *installTool != "" {
-		return runInstallTool(*installTool, *dbPasswordStdin)
+	if *installTool != "" && *rollbackTool != "" ||
+		(*offlineTool || *toolFile != "" || *upstreamTool) && *installTool == "" ||
+		*upstreamTool && (*offlineTool || *toolFile != "") {
+		fmt.Fprintln(os.Stderr, "praimate: invalid combination of managed tool options")
+		return 2
+	}
+	if *installTool != "" || *rollbackTool != "" {
+		return runInstallTool(*installTool, *rollbackTool, *dbPasswordStdin, *upstreamTool,
+			installer.PackageOptions{Offline: *offlineTool, FromFile: *toolFile})
 	}
 	if *listAgents {
 		return runListAgents()
@@ -315,75 +324,84 @@ func runUpdate(autoYes bool) int {
 	return 0
 }
 
-func runInstallTool(name string, dbPasswordStdin bool) int {
+func runInstallTool(name string, rollback string, dbPasswordStdin, upstream bool, pkg installer.PackageOptions) int {
 	installer.ImportUserBinDirs()
 	installer.ImportWindowsRegistryPath()
-	if name == "praimate-code" {
-		if err := installer.InstallPraimateCode(context.Background(), os.Stdout); err != nil {
-			fmt.Fprintf(os.Stderr, "\npraimate: install praimate-code failed: %v\n", err)
-			if errors.Is(err, installer.ErrNoPrebuiltAsset) {
-				fmt.Fprintln(os.Stderr, "       build it from source instead: scripts/build-praimate-code.sh (needs git + bun)")
-			}
-			return 1
-		}
-		fmt.Println("\n✓ praimate-code installed. Launch it with: praimate code")
-		return 0
+	if rollback != "" {
+		name = rollback
 	}
-
 	id := installer.ToolID(name)
-	known := false
-	var hint string
-	for _, tool := range installer.KnownTools() {
-		hint += " " + string(tool.ID)
-		if tool.ID == id {
-			known = true
-		}
-	}
-	if !known {
-		fmt.Fprintf(os.Stderr, "praimate: unknown tool %q. Available:%s praimate-code\n", name, hint)
+	packaged := installer.SupportsManagedPackage(id)
+	if (rollback != "" || pkg.Offline || pkg.FromFile != "" || upstream) && !packaged {
+		fmt.Fprintf(os.Stderr, "praimate: %s has no managed package options\n", name)
 		return 2
 	}
-	methods := installer.ToolMethods(id, installer.ActionInstall, installer.DetectOS())
-	if len(methods) == 0 {
-		fmt.Fprintf(os.Stderr, "praimate: no install method available for %s on this OS\n", name)
-		fmt.Fprintln(os.Stderr, "       common missing prerequisites: uv for graphify/scrapegraph; git+bun+bash for gstack")
-		fmt.Fprintln(os.Stderr, "       Linux:  curl -LsSf https://astral.sh/uv/install.sh | sh")
-		fmt.Fprintln(os.Stderr, "       Windows: irm https://astral.sh/uv/install.ps1 | iex")
-		return 1
+	if upstream && id != installer.ToolREA && id != installer.ToolGraphify {
+		fmt.Fprintf(os.Stderr, "praimate: %s has no upstream installation fallback\n", name)
+		return 2
 	}
-	var register func() error
-	if id == installer.ToolREA {
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	defer cancel()
+	var register func(context.Context) error
+	if id == installer.ToolREA || id == installer.ToolScrapling {
 		c, closeCore, err := openAgentUtilityCore(dbPasswordStdin)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "praimate: open profile to register REA MCP: %v\n", err)
+			fmt.Fprintf(os.Stderr, "praimate: open profile to register %s MCP: %v\n", name, err)
 			return 1
 		}
 		defer closeCore()
-		register = func() error { return c.RegisterManagedREA(context.Background()) }
-	}
-	method := methods[0]
-	for _, candidate := range methods {
-		if len(installer.BlockingPrereqs(candidate, installer.RunOptions{})) == 0 {
-			method = candidate
-			break
+		pkg.Verify = func(ctx context.Context, dir string) error { return c.CheckManagedMCPCandidate(ctx, id, dir) }
+		if id == installer.ToolREA {
+			register = c.RegisterManagedREA
+		} else {
+			register = c.RegisterManagedScrapling
 		}
 	}
-	if missing := installer.BlockingPrereqs(method, installer.RunOptions{}); len(missing) > 0 {
-		fmt.Fprintf(os.Stderr, "praimate: %s requires %s on PATH\n", name, strings.Join(missing, ", "))
-		return 1
+	var err error
+	switch {
+	case rollback != "":
+		err = installer.RollbackManagedPackage(ctx, id, pkg.Verify)
+	case pkg.FromFile != "" || pkg.Offline:
+		err = installer.InstallManagedPackage(ctx, id, pkg, os.Stdout)
+	default:
+		methods := installer.ToolMethods(id, installer.ActionInstall, installer.DetectOS())
+		if len(methods) == 0 {
+			fmt.Fprintf(os.Stderr, "praimate: no install method available for %q on this OS\n", name)
+			return 2
+		}
+		method := methods[0]
+		if upstream {
+			method = methods[len(methods)-1]
+		} else if id == installer.ToolGraphify && method.ID == "uv" {
+			fmt.Fprintln(os.Stderr, "praimate: no verified Graphify package for this platform; use --upstream to opt in to the pinned uv install")
+			return 1
+		} else if !packaged {
+			for _, candidate := range methods {
+				if len(installer.BlockingPrereqs(candidate, installer.RunOptions{})) == 0 {
+					method = candidate
+					break
+				}
+			}
+		}
+		if missing := installer.BlockingPrereqs(method, installer.RunOptions{}); len(missing) > 0 {
+			fmt.Fprintf(os.Stderr, "praimate: %s requires %s on PATH\n", name, strings.Join(missing, ", "))
+			return 1
+		}
+		fmt.Printf("Installing %s with %s\n", name, method.Label)
+		err = installer.RunWithOptions(ctx, method, installer.RunOptions{Package: pkg}, os.Stdout, os.Stderr)
 	}
-	fmt.Printf("Installing %s\n  method: %s\n  command: %s\n\n", name, method.Label, method.Command)
-	if err := installer.Run(context.Background(), method, os.Stdout, os.Stderr); err != nil {
-		fmt.Fprintf(os.Stderr, "\npraimate: install %s failed: %v\n", name, err)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "praimate: %s: %v\n", name, err)
 		return 1
 	}
 	if register != nil {
-		if err := register(); err != nil {
-			fmt.Fprintf(os.Stderr, "praimate: REA installed, but MCP registration failed: %v\n", err)
+		if err := register(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "praimate: %s installed, but MCP registration failed: %v\n", name, err)
 			return 1
 		}
-		fmt.Println("✓ REA is available in the PrAImate MCP catalogue.")
+		fmt.Printf("✓ %s is available in the PrAImate MCP catalogue.\n", name)
 	}
-	fmt.Printf("\n✓ %s installed. New chats and sandboxes will pick it up automatically.\n", name)
+	fmt.Printf("✓ %s is ready. Reopen live sessions to use the active installation.\n", name)
 	return 0
 }

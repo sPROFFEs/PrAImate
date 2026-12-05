@@ -46,6 +46,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Verify managed tool releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for tool in praimate-code graphify rea scrapling; do
+            python3 scripts/verify-managed-tools.py "$tool" --published
+          done
       - name: Verify release and edition contracts
         run: |
           go test ./internal/studio ./cmd/praimate ./internal/installer ./internal/launcher ./internal/remote ./internal/cloudflared ./internal/serverboot ./internal/updater ./internal/orchestrator
@@ -120,7 +127,7 @@ jobs:
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: '1.4.4'
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
@@ -166,10 +173,23 @@ jobs:
         shell: bash
         run: go test ./internal/serverboot
 
+      - name: Verify bundled PrAImate Code integration
+        if: runner.os == 'Linux'
+        env:
+          TARGET: ${{ matrix.target }}
+          EDITIONS: ${{ steps.get_version.outputs.EDITION }}
+        run: |
+          root=dist
+          if [ "$EDITIONS" = server ]; then root=dist/server; fi
+          binary="$GITHUB_WORKSPACE/$root/$TARGET/praimate-code"
+          test -x "$binary"
+          PRAIMATE_TEST_OPENCODE_BINARY="$binary" PRAIMATE_TEST_CODE_BINARY="$binary" \
+            go test ./internal/core -run '^(TestOpenCodeInstalledCompatibility|TestPraimateCodeInstalledHostTLS)$'
+
       - name: Verify Server lifecycle on Linux
         if: runner.os == 'Linux'
         working-directory: cmd/praimate-gui
-        run: go test -tags desktop,production,webkit2_41,server -run 'TestListCLI|TestManaged|TestHeadlessManaged|TestServerListener|TestServerStartup|TestRemoteClientsCannotRegister|TestServerUpdate|TestDetectsReplacedService' .
+        run: go test -tags desktop,production,webkit2_41,server -run 'TestListCLI|TestManaged|TestHeadlessManaged|TestServerListener|TestServerStartup|TestRemoteCatalogCoversFrontendDataBindings|TestRemoteClientsCannotRegister|TestServerUpdate|TestDetectsReplacedService' .
 
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4

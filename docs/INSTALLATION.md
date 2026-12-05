@@ -249,6 +249,12 @@ the most recently installed edition. Set the profile for every launch, including
 services and updates. Run one owner per profile. External CLI account settings
 can still be shared by the operating-system user.
 
+## Install optional tools
+
+Use **CLI & Tools** to install an available package. To install from a verified
+local asset or use an offline cache, see [Managed tools](MANAGED-TOOLS.md#install-repair-and-roll-back).
+Install or import packages on the Server host when administering a Server profile.
+
 ## Updates, source builds and removal
 
 Use `praimate -check-update` / `praimate -update` from the installation you want

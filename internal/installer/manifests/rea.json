@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "id": "rea",
+  "name": "REA",
+  "version": "7.0.0",
+  "runtime_version": "7.0.0",
+  "package_revision": 1,
+  "source": {
+    "upstream": "https://github.com/morluto/rea",
+    "upstream_commit": "fc6867c5145d81031fe7637a56b75e4b720f20c9",
+    "vendor_branch": "vendor/rea",
+    "vendor_tag": "vendor/rea/v7.0.0",
+    "vendor_commit": "f06de7213aaba954e7892b35a3c8f68067f0211a"
+  },
+  "license": "MIT",
+  "distribution": {
+    "repository": "sPROFFEs/PrAImate",
+    "release_tag": "tool-rea-v7.0.0-r1"
+  },
+  "platforms": {
+    "linux-amd64": {
+      "name": "praimate-rea-7.0.0-linux-amd64.tar.gz",
+      "size": 105363730,
+      "sha256": "706ca2c87a1a1d8483154ef391c3e8aa22df3b707e4e7bf5e2c4d3bb03c89129",
+      "format": "tar.gz",
+      "entry": "node-runtime/bin/node"
+    }
+  },
+  "runtime": "24.22.1",
+  "mcp_id": "praimate-rea",
+  "upstream_package_sha512": "aIQx6EVG94lYF0B6CR9LZY0Su+rfhekljIgEdCrAvB/YwIeL9heJYgDDXvKn/2XIbuggNLAs512JmWmAodGMng=="
+}

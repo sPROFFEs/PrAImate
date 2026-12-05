@@ -639,6 +639,7 @@ func EnsurePnpmReady(ctx context.Context, w io.Writer) ([]string, error) {
 // end-to-end without a shell restart.
 // RunOptions are the per-invocation knobs for Run.
 type RunOptions struct {
+	Package PackageOptions
 	// InstallNode opts the user into the Windows winget-based Node
 	// install. Only honored when (a) we're on Windows and (b) the
 	// method has node in Prereqs and node isn't already on PATH.
@@ -658,6 +659,12 @@ func Run(ctx context.Context, m Method, stdout, stderr io.Writer) error {
 // RunWithOptions is Run + caller-supplied opt-ins. Streams stdout/stderr
 // to the writers so the TUI can render output live.
 func RunWithOptions(ctx context.Context, m Method, opts RunOptions, stdout, stderr io.Writer) error {
+	if m.ID == "package" {
+		return InstallManagedPackage(ctx, ToolID(m.ManagedPrefix), opts.Package, stdout)
+	}
+	if id := pinnedBinaryTool(m.DownloadAsset); id != "" {
+		return installPinnedBinary(ctx, id, m, opts.Package, stdout)
+	}
 	if m.ID == "studio" && m.ManagedPrefix == string(ToolPraimateStudio) {
 		return installStudio(ctx, stdout, stderr)
 	}

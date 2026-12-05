@@ -116,6 +116,9 @@ build_one() {
     for shared in "praimate-code$ext" "praimate-code-baseline$ext" "praimate-graphify$ext"; do
       if [ -f "$REUSE_SHARED/$triplet/$shared" ]; then cp "$REUSE_SHARED/$triplet/$shared" "$out/$shared"; fi
     done
+    for shared in "$REUSE_SHARED/$triplet/"PRAIMATE-{CODE,GRAPHIFY}-*; do
+      if [ -f "$shared" ]; then cp "$shared" "$out/"; fi
+    done
   else
     GOOS="$goos" GOARCH="$goarch" CGO_ENABLED=0 \
       go build -trimpath -buildvcs=false -ldflags "$LDFLAGS" -o "$out/wpc$ext" ./cmd/wpc
@@ -154,12 +157,12 @@ build_one() {
   if [ "$WITH_CODE" = "1" ] && [ "$triplet" = "$NATIVE_TRIPLET" ] && [ -z "$REUSE_SHARED" ]; then
     if command -v bun >/dev/null 2>&1; then
       echo "  + praimate-code (native, via build-praimate-code.sh)"
-      OUT="$out" bash scripts/build-praimate-code.sh
+      local code_baseline=0
+      if [ "$goarch" = "amd64" ]; then code_baseline=both; fi
+      BASELINE="$code_baseline" OUT="$out" bash scripts/build-praimate-code.sh
       # Copy for standalone release asset (names expected by tools.go)
       cp "$out/praimate-code$ext" "$DIST_ROOT/praimate-code-$triplet$ext"
       if [ "$goarch" = "amd64" ]; then
-        echo "  + praimate-code-baseline (native, via build-praimate-code.sh)"
-        BASELINE=1 OUT="$out" bash scripts/build-praimate-code.sh
         cp "$out/praimate-code-baseline$ext" "$DIST_ROOT/praimate-code-$triplet-baseline$ext"
       fi
     else
@@ -190,7 +193,7 @@ build_one() {
   mkdir -p "$out/docs"
   cp docs/ACTIVATION.md docs/TARGETS.md docs/SCHEMA.md docs/QUICKSTART.md \
     docs/GUIDE.md docs/AGENT_GUIDE.md docs/CLI_AGENT_API.md \
-    docs/native-cli.md docs/WORKERS.md docs/KNOWLEDGE.md docs/assistant-voice.md docs/RELEASE-GITHUB.md "$out/docs/"
+    docs/native-cli.md docs/WORKERS.md docs/KNOWLEDGE.md docs/MANAGED-TOOLS.md docs/assistant-voice.md docs/RELEASE-GITHUB.md "$out/docs/"
   if [ "$EDITION" = server ]; then cp docs/REMOTE-SERVER.md docs/MOBILE-ANDROID.md "$out/docs/"; fi
 	if [ "$EDITION" = server ]; then cp -R scripts/server "$out/scripts-server"; fi
   mkdir -p "$out/docs/assets"

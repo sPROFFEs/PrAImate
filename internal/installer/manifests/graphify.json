@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "id": "graphify",
+  "name": "Graphify",
+  "version": "0.9.127",
+  "runtime_version": "0.9.127",
+  "package_revision": 1,
+  "source": {
+    "upstream": "https://github.com/Graphify-Labs/graphify",
+    "upstream_commit": "0d369afe6710eb9dd22366fcca1ee28024083235",
+    "vendor_branch": "vendor/graphify",
+    "vendor_tag": "vendor/graphify/v0.9.127",
+    "vendor_commit": "d4431258844ec2d4cb422b1252a7532077f5be2d"
+  },
+  "license": "Apache-2.0",
+  "distribution": {
+    "repository": "sPROFFEs/PrAImate",
+    "release_tag": "tool-graphify-v0.9.127-r1"
+  },
+  "platforms": {
+    "linux-amd64": {
+      "name": "praimate-graphify-linux-amd64",
+      "size": 55080048,
+      "sha256": "78685cce47ad32631753fda47f5699592b3e31145180baea1aae25f49c11db93",
+      "format": "binary",
+      "entry": "praimate-graphify"
+    }
+  }
+}

@@ -17,9 +17,7 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -77,8 +75,8 @@ func beginUsageReceiver(ctx context.Context, c *Core, cli, model string, base ma
 			return nil, err
 		}
 		u.pluginDir = dir
-		path := filepath.Join(dir, "usage.mjs")
-		if err := os.WriteFile(path, []byte(openCodeUsagePlugin), 0600); err != nil {
+		plugin, err := writeOpenCodeLaunchPlugin(dir, openCodeUsagePlugin)
+		if err != nil {
 			l.Close()
 			os.RemoveAll(dir)
 			return nil, err
@@ -99,11 +97,7 @@ func beginUsageReceiver(ctx context.Context, c *Core, cli, model string, base ma
 			os.RemoveAll(dir)
 			return nil, errors.New("OpenCode launch plugins must be an array")
 		}
-		p := filepath.ToSlash(path)
-		if !strings.HasPrefix(p, "/") {
-			p = "/" + p
-		}
-		config["plugin"] = append(plugins, (&url.URL{Scheme: "file", Path: p}).String())
+		config["plugin"] = append(plugins, plugin)
 		encoded, _ := json.Marshal(config)
 		u.Env["OPENCODE_CONFIG_CONTENT"] = string(encoded)
 		u.Env["PRAIMATE_USAGE_ENDPOINT"] = u.endpoint + "/v1/usage"
@@ -354,7 +348,16 @@ func parseTerminalUsage(raw []byte, cli, kind string) ([]StreamEvent, error) {
 	return result, nil
 }
 
-const openCodeUsagePlugin = `export const PrAImateUsage = async () => {
+const openCodeUsagePlugin = `async function report(id, model, tokens) {
+ if (!id || !tokens) return;
+ try {
+  await fetch(process.env.PRAIMATE_USAGE_ENDPOINT, {method:'POST',
+   headers:{'Content-Type':'application/json',Authorization:'Bearer '+process.env.PRAIMATE_USAGE_TOKEN},
+   body:JSON.stringify({id,model,tokens}),signal:AbortSignal.timeout(2000)});
+ } catch {}
+}
+
+export const PrAImateUsage = async () => {
  const models = new Map();
  return {
   event: async ({event}) => {
@@ -368,13 +371,30 @@ const openCodeUsagePlugin = `export const PrAImateUsage = async () => {
     }
     if (event.type !== 'message.part.updated') return;
     const p = event.properties?.part;
-    if (p?.type !== 'step-finish' || !p.id || !p.tokens) return;
-    try {
-      await fetch(process.env.PRAIMATE_USAGE_ENDPOINT, {method:'POST',
-        headers:{'Content-Type':'application/json',Authorization:'Bearer '+process.env.PRAIMATE_USAGE_TOKEN},
-        body:JSON.stringify({id:p.id,model:models.get(p.messageID) || '',tokens:p.tokens}),signal:AbortSignal.timeout(2000)});
-    } catch {}
+    if (p?.type === 'step-finish') await report(p.id, models.get(p.messageID) || '', p.tokens);
   }
  };
+};
+
+export default {
+ id: 'praimate-usage',
+ server: PrAImateUsage,
+ setup({event}) {
+  const models = new Map();
+  const controller = new AbortController();
+  const events = event.subscribe({types:['session.step.started','session.step.ended'],signal:controller.signal});
+  void (async () => {
+   for await (const entry of events) {
+    const data = entry.data;
+    if (entry.type === 'session.step.started') {
+     models.set(data.assistantMessageID, data.model.id);
+     if (models.size > 128) models.delete(models.keys().next().value);
+    } else if (entry.type === 'session.step.ended') {
+     await report(entry.id, models.get(data.assistantMessageID) || '', data.tokens);
+    }
+   }
+  })().catch(() => {});
+  return () => controller.abort();
+ }
 };
 `

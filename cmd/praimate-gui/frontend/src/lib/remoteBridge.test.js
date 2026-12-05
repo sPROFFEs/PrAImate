@@ -10,6 +10,7 @@ test('local managed Server uses native dialogs and windows with the remote works
   window.praimateManagedHost = { native: {
     PickFolder: async () => '/srv/chats',
     PickProjectFolder: async () => '/srv/code',
+    PickToolPackage: async () => '/srv/verified-tool.tar.gz',
     OpenManagedWindow: async route => calls.push(['window', Object.fromEntries(new URLSearchParams(route))])
   }}
   t.mock.method(RemoteClient.prototype, 'events', () => {})
@@ -41,6 +42,7 @@ test('local managed Server uses native dialogs and windows with the remote works
   const app = window.go.main.App
   assert.equal(await app.PickFolder(), '/srv/chats')
   assert.equal(await app.PickProjectFolder(), '/srv/code')
+  assert.equal(await app.PickToolPackage(), '/srv/verified-tool.tar.gz')
   await app.DetachSession('chat', 'chat-1')
   await app.DetachSession('terminal', 'term-1')
   await app.DetachSession('workers', 'workers-1')

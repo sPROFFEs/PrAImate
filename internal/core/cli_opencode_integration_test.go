@@ -90,7 +90,10 @@ func TestOpenCodeInstalledCompatibility(t *testing.T) {
 			} `json:"messages"`
 			Tools []struct {
 				Function struct {
-					Name string `json:"name"`
+					Name       string `json:"name"`
+					Parameters struct {
+						Properties map[string]any `json:"properties"`
+					} `json:"parameters"`
 				} `json:"function"`
 			} `json:"tools"`
 		}
@@ -121,6 +124,9 @@ func TestOpenCodeInstalledCompatibility(t *testing.T) {
 				for _, tool := range request.Tools {
 					if tool.Function.Name == "skill" {
 						toolName, arguments = "skill", `{"name":"compat-skill"}`
+						if _, ok := tool.Function.Parameters.Properties["id"]; ok {
+							arguments = `{"id":"compat-skill"}`
+						}
 						skillRequested.Store(true)
 						break
 					}
@@ -138,14 +144,19 @@ func TestOpenCodeInstalledCompatibility(t *testing.T) {
 		} else if strings.Contains(latestUser, "compat-resume") {
 			delta["content"] = "compat-resume-ok"
 			if !commandRequested.Load() {
-				toolName, arguments = "bash", `{"command":"printf compatibility-ok > compat.txt","description":"Write isolated compatibility fixture"}`
-				commandRequested.Store(true)
+				for _, tool := range request.Tools {
+					if tool.Function.Name == "bash" || tool.Function.Name == "shell" {
+						toolName, arguments = tool.Function.Name, `{"command":"printf compatibility-ok > compat.txt","description":"Write isolated compatibility fixture"}`
+						commandRequested.Store(true)
+						break
+					}
+				}
 			}
 		}
 		if toolName != "" {
 			finish = "tool_calls"
 			delta = map[string]any{"tool_calls": []any{map[string]any{
-				"index": 0, "id": "fixture-call", "type": "function",
+				"index": 0, "id": "fixture-" + toolName, "type": "function",
 				"function": map[string]any{"name": toolName, "arguments": arguments},
 			}}}
 		}
@@ -218,7 +229,7 @@ func TestOpenCodeInstalledCompatibility(t *testing.T) {
 	for _, event := range events {
 		if event.Type == "tool_end" && event.OK {
 			mcpOK = mcpOK || strings.HasSuffix(event.Tool, "echo")
-			commandOK = commandOK || event.Tool == "bash"
+			commandOK = commandOK || event.Tool == "bash" || event.Tool == "shell"
 			if event.Tool == "skill" {
 				part, _ := event.Raw["part"].(map[string]any)
 				state, _ := part["state"].(map[string]any)
@@ -248,15 +259,21 @@ func TestOpenCodeInstalledCompatibility(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	// Test the real CLI's otherwise silent long quota wait. The launch plugin
-	// must stop it while preserving the session for a different model.
+	// 1.x reports the long quota wait via the status plugin. 2.x rejects the
+	// quota error immediately. Both must keep the original session available.
 	quotaExceeded.Store(true)
 	quotaCtx, stop := context.WithTimeout(ctx, 25*time.Second)
 	defer stop()
 	limited, quotaErr := adapter.ResumeStream(quotaCtx, first.SessionID, ResumeOpts{
 		Cwd: project, Message: "compat-quota", Model: "praimate-local/compat", Tools: "full", Env: env,
 	}, emit)
-	if quotaErr == nil || !strings.Contains(quotaErr.Error(), "Free usage exceeded") || !strings.Contains(quotaErr.Error(), "choose another model") || limited == nil || limited.SessionID != first.SessionID {
+	var actionable bool
+	if quotaErr != nil {
+		message := quotaErr.Error()
+		actionable = strings.Contains(message, "Free usage exceeded") && strings.Contains(message, "choose another model") ||
+			strings.Contains(message, "Free usage limit reached") && strings.Contains(message, "switch models")
+	}
+	if !actionable || limited == nil || limited.SessionID != first.SessionID {
 		t.Fatalf("upstream quota bridge: reply=%+v err=%v", limited, quotaErr)
 	}
 }

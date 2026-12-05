@@ -25,6 +25,8 @@ const openCodeStatusPlugin = `export const PrAImateStatus = async () => {
     process.stdout.write(JSON.stringify({type:'praimate.session.status',sessionID:root,status:props.status}) + '\n');
   }};
 };
+// OpenCode 2.x already emits retry events in its JSON stream.
+export default {id:'praimate-status', server:PrAImateStatus, setup() {}};
 `
 
 func openCodeStatusEnvironment(base map[string]string, sessionID string) (map[string]string, func(), error) {
@@ -45,16 +47,12 @@ func openCodeStatusEnvironment(base map[string]string, sessionID string) (map[st
 		return nil, nil, err
 	}
 	cleanup := func() { _ = os.RemoveAll(dir) }
-	path := filepath.Join(dir, "status.mjs")
-	if err := os.WriteFile(path, []byte(openCodeStatusPlugin), 0600); err != nil {
+	plugin, err := writeOpenCodeLaunchPlugin(dir, openCodeStatusPlugin)
+	if err != nil {
 		cleanup()
 		return nil, nil, err
 	}
-	p := filepath.ToSlash(path)
-	if !strings.HasPrefix(p, "/") {
-		p = "/" + p
-	}
-	config["plugin"] = append(plugins, (&url.URL{Scheme: "file", Path: p}).String())
+	config["plugin"] = append(plugins, plugin)
 	encoded, _ := json.Marshal(config)
 	env := make(map[string]string, len(base)+2)
 	for key, value := range base {
@@ -65,11 +63,34 @@ func openCodeStatusEnvironment(base map[string]string, sessionID string) (map[st
 	return env, cleanup, nil
 }
 
+// OpenCode 1.x resolves a local directory's index. OpenCode 2.x requires a
+// directory for explicitly configured plugins and uses the same index.
+func writeOpenCodeLaunchPlugin(dir, source string) (string, error) {
+	if err := os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"type":"module","main":"./index.js"}`), 0600); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "index.js"), []byte(source), 0600); err != nil {
+		return "", err
+	}
+	path := filepath.ToSlash(dir)
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	return (&url.URL{Scheme: "file", Path: path}).String(), nil
+}
+
 func openCodeRetryStatus(raw map[string]any) (string, error) {
 	if payload, ok := raw["payload"].(map[string]any); ok {
 		raw = payload
 	}
 	status, _ := raw["status"].(map[string]any)
+	if stringFromMap(raw, "type") == "retry" {
+		providerError, _ := raw["error"].(map[string]any)
+		status = map[string]any{
+			"type": "retry", "message": stringFromMap(providerError, "message"),
+			"next": raw["nextRetryAt"], "attempt": raw["attempt"],
+		}
+	}
 	if props, ok := raw["properties"].(map[string]any); ok && status == nil {
 		status, _ = props["status"].(map[string]any)
 	}

@@ -105,12 +105,16 @@ func releaseAssetURL(rel *updater.Release, assetName string) (string, int64) {
 // rename, so an interrupted download never leaves a half-written
 // executable at the final path.
 func downloadTo(ctx context.Context, url, destPath string, wantSize int64) error {
+	return downloadToWithClient(ctx, downloadClient, url, destPath, wantSize)
+}
+
+func downloadToWithClient(ctx context.Context, client *http.Client, url, destPath string, wantSize int64) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("User-Agent", "praimate-installer/"+version.Current)
-	resp, err := downloadClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
@@ -127,7 +131,11 @@ func downloadTo(ctx context.Context, url, destPath string, wantSize int64) error
 		return err
 	}
 	tmpName := tmp.Name()
-	n, err := io.Copy(tmp, resp.Body)
+	var body io.Reader = resp.Body
+	if wantSize > 0 {
+		body = io.LimitReader(resp.Body, wantSize+1)
+	}
+	n, err := io.Copy(tmp, body)
 	if cerr := tmp.Close(); err == nil {
 		err = cerr
 	}

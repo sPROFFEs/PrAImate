@@ -186,7 +186,7 @@ func parseOpenCodeStream(r io.Reader, emit StreamHandler) (*Reply, error) {
 			var rawMap map[string]any
 			if jerr := json.Unmarshal(trimmed, &rawMap); jerr == nil {
 				line := decodeOpenCodeLine(rawMap)
-				if line.Type == "praimate.session.status" || line.Type == "session.status" {
+				if line.Type == "praimate.session.status" || line.Type == "session.status" || line.Type == "retry" {
 					if sessionID != "" && line.SessionID != "" && line.SessionID != sessionID {
 						continue
 					}

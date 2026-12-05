@@ -36,19 +36,22 @@ func (r *noEOFReader) Read(p []byte) (int, error) {
 }
 
 func TestOpenCodeShortRetryContinuesAndLongRetryStops(t *testing.T) {
-	for _, test := range []struct {
-		wait time.Duration
-		stop bool
-	}{{time.Second, false}, {time.Hour, true}} {
-		raw := fmt.Sprintf(`{"type":"session.status","sessionID":"parent","properties":{"status":{"type":"retry","message":"Provider overloaded","next":%d,"attempt":1}}}`+"\n", time.Now().Add(test.wait).UnixMilli())
-		raw += `{"type":"text","sessionID":"parent","part":{"text":"Recovered"}}` + "\n"
-		var events []StreamEvent
-		reply, err := parseOpenCodeStream(strings.NewReader(raw), func(event StreamEvent) { events = append(events, event) })
-		if (err != nil) != test.stop {
-			t.Fatalf("wait=%s, err=%v", test.wait, err)
-		}
-		if !test.stop && (reply.Text != "Recovered" || events[0].Type != "retry") {
-			t.Fatalf("short retry lost: %+v, %+v", reply, events)
+	for _, format := range []string{
+		`{"type":"session.status","sessionID":"parent","properties":{"status":{"type":"retry","message":"Provider overloaded","next":%d,"attempt":1}}}`,
+		`{"type":"retry","sessionID":"parent","nextRetryAt":%d,"attempt":1,"error":{"message":"Provider overloaded"}}`,
+	} {
+		for _, wait := range []time.Duration{time.Second, time.Hour} {
+			raw := fmt.Sprintf(format+"\n", time.Now().Add(wait).UnixMilli())
+			raw += `{"type":"text","sessionID":"parent","part":{"text":"Recovered"}}` + "\n"
+			var events []StreamEvent
+			reply, err := parseOpenCodeStream(strings.NewReader(raw), func(event StreamEvent) { events = append(events, event) })
+			stop := wait == time.Hour
+			if (err != nil) != stop {
+				t.Fatalf("wait=%s, err=%v", wait, err)
+			}
+			if !stop && (reply.Text != "Recovered" || events[0].Type != "retry") {
+				t.Fatalf("short retry lost: %+v, %+v", reply, events)
+			}
 		}
 	}
 }

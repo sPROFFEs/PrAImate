@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "id": "praimate-code",
+  "name": "PrAImate Code",
+  "version": "2.4.5",
+  "runtime_version": "2.4.5",
+  "package_revision": 1,
+  "source": {
+    "upstream": "https://github.com/anomalyco/opencode",
+    "upstream_commit": "891bb1ba27226896e237752663fa4d9e5067ed1d",
+    "vendor_branch": "vendor/praimate-code",
+    "vendor_tag": "vendor/praimate-code/v2.4.5",
+    "vendor_commit": "82e9fe8b7d909ab99d47885814843195a734cf2e"
+  },
+  "license": "MIT",
+  "distribution": {
+    "repository": "sPROFFEs/PrAImate",
+    "release_tag": "tool-praimate-code-v2.4.5-r1"
+  },
+  "platforms": {
+    "linux-amd64": {
+      "name": "praimate-code-linux-amd64",
+      "size": 272423088,
+      "sha256": "1d085e4307209a2f1d126486e4f9aebe8872b5373289f28fd9bfc411a9704a7c",
+      "format": "binary",
+      "entry": "praimate-code"
+    },
+    "linux-amd64-baseline": {
+      "name": "praimate-code-linux-amd64-baseline",
+      "size": 272423088,
+      "sha256": "1d085e4307209a2f1d126486e4f9aebe8872b5373289f28fd9bfc411a9704a7c",
+      "format": "binary",
+      "entry": "praimate-code"
+    }
+  },
+  "runtime": "1.4.4"
+}

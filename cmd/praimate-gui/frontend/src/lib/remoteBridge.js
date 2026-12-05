@@ -36,6 +36,9 @@ export async function installRemoteBridge(token, options = {}) {
     history.replaceState(null, '', `#${editor}`)
     client.call('files.watch', [workspace]).catch(error => notify('praimate:remote-warning', {message:error.message}))
   }, openNative)
+  const nativeStudioPreferences = async () => {
+    throw new Error('Editor extension preferences are available in the native Studio settings.')
+  }
   if (workspace) client.call('files.watch',[workspace]).catch(()=>{})
   async function pickServerFolder(project = false) {
     if (native) {
@@ -100,6 +103,7 @@ export async function installRemoteBridge(token, options = {}) {
     EditorMode: () => ({ active: !!workspace, folder: workspace, chatId: editor.get('chat') || '' }),
     PickFolder: pickServerFolder, PickProjectFolder: () => pickServerFolder(true),
     PickSkillSourceV2: async kind => kind === 'directory' ? pickServerFolder() : (await upload(false, '.zip'))[0]?.path || '',
+    PickToolPackage: async () => native ? native.PickToolPackage() : (await upload(false))[0]?.path || '',
     PickSkillZipFile: async () => (await upload(false, '.zip'))[0]?.path || '',
     PickChatAttachments: () => upload(true),
     ReviewAgentImportDialog: async () => { const item = (await upload(false, '.md,.yaml,.yml,.zip,.praimate-agent'))[0]; if (!item) return null; if (/\.(zip|praimate-agent)$/i.test(item.name)) return client.call('agents.inspect', [item.path]); return { agent: await client.call('agents.import', [item.path]) } },
@@ -122,6 +126,8 @@ export async function installRemoteBridge(token, options = {}) {
     CreateSkillInStudio: async name => openEditor(await client.call('skills.create', [name])),
     StudioOpenProject: studio.openProject,
     StudioGetStatus: studio.status,
+    StudioGetEditorPreferences: nativeStudioPreferences,
+    StudioSaveEditorPreferences: nativeStudioPreferences,
     SaveStudioConfig: studio.saveConfig,
     BeginVoiceCapture: () => ({native:false,id:'client-capture'}), EndVoiceCapture: () => true,
     FinishNativeVoiceCapture: () => { throw new Error('Capture microphone audio on this device before sending it for transcription') },
