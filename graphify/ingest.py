@@ -1,10 +1,14 @@
 # fetch URLs (tweet/arxiv/pdf/web) and save as annotated markdown
 from __future__ import annotations
+from collections.abc import Callable
+from contextlib import suppress
 import json
 import re
+import uuid
 import urllib.error
 import urllib.parse
 from datetime import datetime, timezone
+from os import linesep
 from pathlib import Path
 
 from graphify.security import safe_fetch, safe_fetch_text, validate_url
@@ -61,18 +65,24 @@ def _safe_filename(url: str, suffix: str) -> str:
     return name + suffix
 
 
+def _host_is(host: str, *domains: str) -> bool:
+    """True when *host* is one of *domains* or a subdomain of one."""
+    return any(host == domain or host.endswith(f".{domain}") for domain in domains)
+
+
 def _detect_url_type(url: str) -> str:
     """Classify the URL for targeted extraction."""
-    lower = url.lower()
-    if "twitter.com" in lower or "x.com" in lower:
-        return "tweet"
-    if "arxiv.org" in lower:
-        return "arxiv"
-    if "github.com" in lower:
-        return "github"
-    if "youtube.com" in lower or "youtu.be" in lower:
-        return "youtube"
     parsed = urllib.parse.urlparse(url)
+    # Match the host, not the URL text: dropbox.com and netflix.com contain "x.com".
+    host = (parsed.hostname or "").rstrip(".")
+    if _host_is(host, "twitter.com", "x.com"):
+        return "tweet"
+    if _host_is(host, "arxiv.org"):
+        return "arxiv"
+    if _host_is(host, "github.com"):
+        return "github"
+    if _host_is(host, "youtube.com", "youtu.be"):
+        return "youtube"
     path = parsed.path.lower()
     if path.endswith(".pdf"):
         return "pdf"
@@ -102,8 +112,15 @@ def _html_to_markdown(html: str, url: str) -> str:
 
 def _fetch_tweet(url: str, author: str | None, contributor: str | None) -> tuple[str, str]:
     """Fetch a tweet URL. Returns (content, filename)."""
-    # Normalize to twitter.com for oEmbed
-    oembed_url = url.replace("x.com", "twitter.com")
+    # Normalize to twitter.com for oEmbed. Rewrite the host only: a plain
+    # text replace also rewrote "x.com" wherever it appeared in the path or query.
+    parts = urllib.parse.urlsplit(url)
+    host = (parts.hostname or "").rstrip(".")
+    if _host_is(host, "x.com"):
+        host = host[: -len("x.com")] + "twitter.com"
+        netloc = f"{host}:{parts.port}" if parts.port else host
+        parts = parts._replace(netloc=netloc)
+    oembed_url = urllib.parse.urlunsplit(parts)
     oembed_api = f"https://publish.twitter.com/oembed?url={urllib.parse.quote(oembed_url)}&omit_script=true"
     try:
         data = json.loads(safe_fetch_text(oembed_api))
@@ -207,12 +224,51 @@ Source: {url}
     return content, filename
 
 
-def _download_binary(url: str, suffix: str, target_dir: Path) -> Path:
-    """Download a binary file (PDF, image) directly."""
-    filename = _safe_filename(url, suffix)
+def _free_capture_path(target_dir: Path, filename: str) -> Path:
+    """Pick *filename*, or the first free numbered variant, in *target_dir*.
+
+    Uses lstat so no existing directory entry is replaced, including a
+    dangling symlink that a write would otherwise follow out of the corpus.
+    The writer still needs an exclusive open to reserve the selected name.
+    """
+    stem, suffix = Path(filename).stem, Path(filename).suffix
     out_path = target_dir / filename
-    out_path.write_bytes(safe_fetch(url))
-    return out_path
+    counter = 1
+    while True:
+        try:
+            out_path.lstat()
+        except FileNotFoundError:
+            return out_path
+        out_path = target_dir / f"{stem}_{counter}{suffix}"
+        counter += 1
+
+
+def _write_capture(target_dir: Path, filename: str, content: str | Callable[[], bytes]) -> Path:
+    """Write a capture under a unique name without clobbering another writer."""
+    out_path = _free_capture_path(target_dir, filename)
+    # Inspect the destination before fetching, and fetch at most once per capture.
+    payload = content() if callable(content) else content
+    if isinstance(payload, str):
+        # Preserve the newline translation of Path.write_text on Windows.
+        payload = payload.replace("\n", linesep).encode("utf-8")
+    while True:
+        try:
+            handle = out_path.open("xb")
+        except FileExistsError:
+            out_path = _free_capture_path(target_dir, filename)
+            continue
+        try:
+            with handle:
+                handle.write(payload)
+        except (OSError, UnicodeError):
+            with suppress(OSError):
+                out_path.unlink()
+            raise
+        return out_path
+
+
+def _download_binary(url: str, suffix: str, target_dir: Path) -> Path:
+    return _write_capture(target_dir, _safe_filename(url, suffix), lambda: safe_fetch(url))
 
 
 def ingest(url: str, target_dir: Path, author: str | None = None, contributor: str | None = None) -> Path:
@@ -256,17 +312,11 @@ def ingest(url: str, target_dir: Path, author: str | None = None, contributor: s
     except (urllib.error.HTTPError, urllib.error.URLError, OSError) as exc:
         raise RuntimeError(f"ingest: failed to fetch {url!r}: {exc}") from exc
 
-    out_path = target_dir / filename
-    # Avoid overwriting - append counter if needed
-    counter = 1
-    while out_path.exists() and counter < 1000:
-        stem = Path(filename).stem
-        out_path = target_dir / f"{stem}_{counter}.md"
-        counter += 1
-
-    out_path.write_text(content, encoding="utf-8")
+    out_path = _write_capture(target_dir, filename, content)
     print(f"Saved {url_type}: {out_path.name}")
     return out_path
+
+OUTCOMES = ("useful", "dead_end", "corrected")
 
 
 def save_query_result(
@@ -275,19 +325,33 @@ def save_query_result(
     memory_dir: Path,
     query_type: str = "query",
     source_nodes: list[str] | None = None,
+    outcome: str | None = None,
+    correction: str | None = None,
 ) -> Path:
     """Save a Q&A result as markdown so it gets extracted into the graph on next --update.
 
     Files are stored in memory_dir (typically graphify-out/memory/) with YAML frontmatter
     that graphify's extractor reads as node metadata. This closes the feedback loop:
     the system grows smarter from both what you add AND what you ask.
+
+    ``outcome`` (one of :data:`OUTCOMES`) and ``correction`` are optional work-memory
+    signals: they are written both to the frontmatter (so `graphify reflect` can
+    aggregate them deterministically) and to an ``## Outcome`` body section (so the
+    signal round-trips into the graph on the next semantic re-extraction).
     """
+    if outcome is not None and outcome not in OUTCOMES:
+        raise ValueError(f"outcome must be one of {OUTCOMES}, got {outcome!r}")
+
     memory_dir = Path(memory_dir)
     memory_dir.mkdir(parents=True, exist_ok=True)
 
     now = datetime.now(timezone.utc)
     slug = re.sub(r"[^\w]", "_", question.lower())[:50].strip("_")
-    filename = f"query_{now.strftime('%Y%m%d_%H%M%S')}_{slug}.md"
+    # A second-granularity stamp plus a 50-char slug is not unique: two saves in
+    # the same second whose questions share a prefix resolve to one path, and the
+    # later write_text silently replaces the earlier one (#3301). The short uuid
+    # makes every save its own file; the query_ prefix and .md suffix are kept.
+    filename = f"query_{now.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}_{slug}.md"
 
     frontmatter_lines = [
         "---",
@@ -296,8 +360,12 @@ def save_query_result(
         f'question: "{_yaml_str(question)}"',
         'contributor: "graphify"',
     ]
+    if outcome:
+        frontmatter_lines.append(f'outcome: "{_yaml_str(outcome)}"')
+    if correction:
+        frontmatter_lines.append(f'correction: "{_yaml_str(correction)}"')
     if source_nodes:
-        nodes_str = ", ".join(f'"{n}"' for n in source_nodes[:10])
+        nodes_str = ", ".join(f'"{_yaml_str(n)}"' for n in source_nodes[:10])
         frontmatter_lines.append(f"source_nodes: [{nodes_str}]")
     frontmatter_lines.append("---")
 
@@ -309,6 +377,12 @@ def save_query_result(
         "",
         answer,
     ]
+    if outcome or correction:
+        body_lines += ["", "## Outcome", ""]
+        if outcome:
+            body_lines.append(f"- Signal: {outcome}")
+        if correction:
+            body_lines.append(f"- Correction: {correction}")
     if source_nodes:
         body_lines += ["", "## Source Nodes", ""]
         body_lines += [f"- {n}" for n in source_nodes]
