@@ -47,10 +47,9 @@ fi
 #    and backticks survive injection into the TSX as a plain JS string
 #    literal. opentui's <text> renders the embedded \n as line breaks,
 #    reproducing the multi-line banner the original <Logo /> drew.
-PRAIMATE_CODE_ART_JSON="$(cat <<'PCART'
+read -r PRAIMATE_CODE_ART_JSON <<'PCART'
 "               _            _                      _     \n _ __ _ _ __ _(_)_ __  __ _| |_ ___ ___ __ ___  __| |___ \n| '_ \\ '_/ _` | | '  \\/ _` |  _/ -_)___/ _/ _ \\/ _` / -_)\n| .__/_| \\__,_|_|_|_|_\\__,_|\\__\\___|   \\__\\___/\\__,_\\___|\n|_|                                                      "
 PCART
-)"
 if [ -f "$HOME_TSX" ] && grep -q '<Logo />' "$HOME_TSX"; then
   REPLACEMENT="<text selectable={false}>{${PRAIMATE_CODE_ART_JSON}}</text>" \
     perl -0pi -e 's/<Logo \/>/$ENV{REPLACEMENT}/' "$HOME_TSX"

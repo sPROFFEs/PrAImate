@@ -31,6 +31,7 @@ case "$1" in
   run)
     test "$BUN_COMPILE_RELEASE" = "bun-v$PRAIMATE_TEST_BUN_VERSION"
     grep -q 'praimate:host-tls' src/server-process.ts
+    grep -Fq '<text selectable={false}>' ../tui/src/routes/home.tsx
     target="$OPENCODE_TARGET"
     ext=''
     case "$target" in windows-*) ext='.exe' ;; esac
