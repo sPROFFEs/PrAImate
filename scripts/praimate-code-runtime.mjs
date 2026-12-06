@@ -14,6 +14,26 @@ function replaceRequired(file, marker, anchor, replacement) {
 if (existsSync(v2Build)) {
   replaceRequired(v2Build, "OPENCODE_CLI_NAME: \"'praimate-code'\"", "OPENCODE_CLI_NAME: \"'opencode'\"",
     "OPENCODE_CLI_NAME: \"'praimate-code'\"")
+  // Shared runners can be rate-limited by the release API. The same pinned
+  // release serves the archive and SHA-256 manifest at public download URLs.
+  replaceRequired(v2Build, 'Promise<Map<string, string> | undefined>', 'Promise<Map<string, string>>',
+    'Promise<Map<string, string> | undefined>')
+  replaceRequired(v2Build, 'praimate:bun-release-download',
+    '      if (!response.ok) throw new Error(`Failed to resolve Bun release ${release}: ${response.status}`)',
+    '      if (response.status === 403 || response.status === 429) return undefined // praimate:bun-release-download\n' +
+    '      if (!response.ok) throw new Error(`Failed to resolve Bun release ${release}: ${response.status}`)')
+  replaceRequired(v2Build, 'const releaseURL = `https://github.com/oven-sh/bun/releases/download/',
+    '  const url = assets.get(`${name}.zip`)\n' +
+    '  if (!url) throw new Error(`Bun release ${release} does not include ${name}.zip`)\n' +
+    '  const sumsUrl = assets.get("SHASUMS256.txt")\n' +
+    '  if (!sumsUrl) throw new Error(`Bun release ${release} does not include SHASUMS256.txt`)\n' +
+    '  const token = process.env.GH_TOKEN ?? process.env.GITHUB_TOKEN',
+    '  const releaseURL = `https://github.com/oven-sh/bun/releases/download/${encodeURIComponent(release)}`\n' +
+    '  const url = assets ? assets.get(`${name}.zip`) : `${releaseURL}/${name}.zip`\n' +
+    '  if (!url) throw new Error(`Bun release ${release} does not include ${name}.zip`)\n' +
+    '  const sumsUrl = assets ? assets.get("SHASUMS256.txt") : `${releaseURL}/SHASUMS256.txt`\n' +
+    '  if (!sumsUrl) throw new Error(`Bun release ${release} does not include SHASUMS256.txt`)\n' +
+    '  const token = assets ? process.env.GH_TOKEN ?? process.env.GITHUB_TOKEN : undefined')
   // The upstream shared service does not inherit per-invocation provider keys,
   // MCP configuration or certificate trust. Keep each default launch private.
   replaceRequired(resolve(root, 'packages/cli/src/services/server-connection.ts'), 'praimate:standalone',
