@@ -25,6 +25,10 @@ PrAImate Code keeps each default launch in a private runtime so its provider,
 TLS and MCP settings reach OpenCode 2.x. Existing OpenCode MCP configurations
 continue to expose their tools directly. OpenCode 2.x retry events and usage
 reports feed the existing PrAImate activity and usage views.
+PrAImate passes Local LLM token limits to PrAImate Code and OpenCode for direct
+and registered local routes. When available, serving metadata caps the model's
+context window. The default output reserve is at most 4,096 tokens. Set an
+explicit output limit in Local LLM for a model that needs a larger reserve.
 Code and Studio launch an interactive terminal through `mini` when OpenCode
 2.x accepts the selected model only there. Sessions opened without a model
 use the full terminal interface. Headless chat and Workers keep using `run`.

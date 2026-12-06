@@ -381,6 +381,11 @@ func (c *Core) PrepareExecution(ctx context.Context, cfg *EffectiveExecutionConf
 	if cfg.CLI == "praimate-cli" {
 		return c.prepareNativeExecution(ctx, cfg)
 	}
+	if isOpenCodeLikeAdapter(cfg.CLI) {
+		if err := c.prepareOpenCodeLocalBudget(ctx, cfg); err != nil {
+			return fmt.Errorf("prepare local OpenCode model limits: %w", err)
+		}
+	}
 	if err := c.prepareCLIHostTLS(ctx, cfg); err != nil {
 		return fmt.Errorf("prepare host certificates: %w", err)
 	}
@@ -618,6 +623,17 @@ func writeOpenCodeLocalRoute(cwd string, local ChatLocalEndpoint) error {
 	if !strings.HasSuffix(baseURL, "/v1") {
 		baseURL += "/v1"
 	}
+	model := map[string]any{"name": local.Model}
+	limit := map[string]int{}
+	if local.ContextTokens > 0 {
+		limit["context"] = local.ContextTokens
+	}
+	if local.OutputTokens > 0 {
+		limit["output"] = local.OutputTokens
+	}
+	if len(limit) > 0 {
+		model["limit"] = limit
+	}
 	providers["praimate-local"] = map[string]any{
 		"npm":  "@ai-sdk/openai-compatible",
 		"name": "PrAImate local endpoint",
@@ -625,7 +641,7 @@ func writeOpenCodeLocalRoute(cwd string, local ChatLocalEndpoint) error {
 			"baseURL": baseURL,
 			"apiKey":  "{env:OPENAI_API_KEY}",
 		},
-		"models": map[string]any{local.Model: map[string]any{"name": local.Model}},
+		"models": map[string]any{local.Model: model},
 	}
 	raw, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {

@@ -146,13 +146,13 @@ func (b *cliHostTLSBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	proxy.ServeHTTP(w, r)
 }
 
-func cliTLSObject(parent map[string]any, key string) (map[string]any, error) {
+func openCodeConfigObject(parent map[string]any, key string) (map[string]any, error) {
 	if parent[key] == nil {
 		return map[string]any{}, nil
 	}
 	object, ok := parent[key].(map[string]any)
 	if !ok {
-		return nil, fmt.Errorf("OpenCode local TLS configuration %q must be an object", key)
+		return nil, fmt.Errorf("OpenCode launch configuration %q must be an object", key)
 	}
 	return object, nil
 }
@@ -170,7 +170,7 @@ func (c *Core) prepareCLIHostTLSRoutes(ctx context.Context, cfg *EffectiveExecut
 	if raw != "" && (json.Unmarshal([]byte(raw), &config) != nil || config == nil) {
 		return errors.New("invalid OpenCode launch configuration for local TLS")
 	}
-	providers, err := cliTLSObject(config, "provider")
+	providers, err := openCodeConfigObject(config, "provider")
 	if err != nil {
 		return err
 	}
@@ -209,15 +209,15 @@ func (c *Core) prepareCLIHostTLSRoutes(ctx context.Context, cfg *EffectiveExecut
 				}
 			}
 		}
-		provider, err := cliTLSObject(providers, name)
+		provider, err := openCodeConfigObject(providers, name)
 		if err != nil {
 			return err
 		}
-		options, err := cliTLSObject(provider, "options")
+		options, err := openCodeConfigObject(provider, "options")
 		if err != nil {
 			return err
 		}
-		headers, err := cliTLSObject(options, "headers")
+		headers, err := openCodeConfigObject(options, "headers")
 		if err != nil {
 			return err
 		}

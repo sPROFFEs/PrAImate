@@ -14,7 +14,90 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/sPROFFEs/PrAImate/internal/ollama"
 )
+
+func TestOpenCodeInstalledLocalBudget(t *testing.T) {
+	for _, target := range []struct{ cli, env string }{{"praimate-code", "PRAIMATE_TEST_CODE_BINARY"}, {"opencode", "PRAIMATE_TEST_OPENCODE_BINARY"}} {
+		t.Run(target.cli, func(t *testing.T) {
+			bin := os.Getenv(target.env)
+			if bin == "" {
+				t.Skipf("set %s to test the installed runtime", target.env)
+			}
+			for _, route := range []string{"direct", "saved"} {
+				t.Run(route, func(t *testing.T) { testOpenCodeLocalBudget(t, target.cli, bin, route == "saved") })
+			}
+		})
+	}
+}
+
+func testOpenCodeLocalBudget(t *testing.T, cli, bin string, saved bool) {
+	t.Helper()
+	root := t.TempDir()
+	isolateOpenCodeFixture(t, root)
+	c := nativeTestCore(t)
+	c.nativeLimits.http = nil
+	const model = "qwen3.8-vLLM"
+	var bounded, tooLarge atomic.Int32
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			fmt.Fprint(w, `{"data":[{"id":"qwen3.8-vLLM","max_model_len":65536}]}`)
+			return
+		}
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		var body struct {
+			MaxTokens           int `json:"max_tokens"`
+			MaxCompletionTokens int `json:"max_completion_tokens"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode completion: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		// Recreate the gateway's counted prompt, including tools and chat template.
+		limit := max(body.MaxTokens, body.MaxCompletionTokens)
+		if 33537+limit > 65536 {
+			tooLarge.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprintf(w, `{"error":{"message":"This model's maximum context length is 65536 tokens. However, you requested %d output tokens and your prompt contains at least 33537 input tokens.","type":"BadRequestError","code":"context_length_exceeded"}}`, limit)
+			return
+		}
+		if limit > 0 {
+			bounded.Add(1)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, nativeSSE("local-budget-ok", "stop"))
+	}))
+	defer backend.Close()
+	local := &ChatLocalEndpoint{Endpoint: backend.URL, Model: model}
+	request := ExecutionRequest{Surface: SurfaceChat, CLI: cli, Cwd: root, Local: local}
+	if saved {
+		if _, err := ollama.ApplyOpenCodeModels("praimate_local", "Local fixture", ollama.Settings{Endpoint: backend.URL}, []string{model}, true); err != nil {
+			t.Fatal(err)
+		}
+		request.Local, request.Model = nil, "praimate_local/"+model
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	cfg, err := c.ResolveExecutionConfig(ctx, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.PrepareExecution(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	adapter := NewOpenCodeAdapter()
+	adapter.bin = bin
+	result, err := adapter.SingleShotStream(ctx, SingleShotOpts{Cwd: root, Model: cfg.Model, Message: "hola", Env: cfg.Env}, nil)
+	if err != nil || result == nil || !strings.Contains(result.Text, "local-budget-ok") || bounded.Load() == 0 || tooLarge.Load() != 0 {
+		t.Fatalf("reply=%+v bounded=%d oversized=%d err=%v", result, bounded.Load(), tooLarge.Load(), err)
+	}
+}
 
 // Opt in with an absolute path to an independently downloaded OpenCode binary.
 // No real model/account is used: all completion requests go to the fixture.
