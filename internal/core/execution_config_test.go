@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,38 @@ import (
 
 	"github.com/sPROFFEs/PrAImate/internal/launcher"
 )
+
+func TestOpenCodeLocalBudgetRespectsConfiguredLimitsAndServingWindow(t *testing.T) {
+	t.Setenv("OPENCODE_CONFIG_CONTENT", "")
+	c := nativeTestCore(t)
+	ctx := context.Background()
+	if _, err := c.SaveLocalHost(ctx, LocalHost{ID: "local", Endpoint: "http://local.test/v1", ContextTokens: 131072, OutputTokens: 2048}); err != nil {
+		t.Fatal(err)
+	}
+	c.nativeLimits.http = &http.Client{Transport: nativeTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/v1/models" {
+			return nativeHTTP(`{"data":[{"id":"model","max_model_len":65536}]}`), nil
+		}
+		res := nativeHTTP(`{}`)
+		res.StatusCode = 404
+		return res, nil
+	})}
+	cfg := EffectiveExecutionConfig{
+		CLI: "praimate-code", Local: &ChatLocalEndpoint{Endpoint: "http://local.test/v1", Model: "model"},
+		Env: map[string]string{"OPENCODE_CONFIG_CONTENT": `{"provider":{"praimate-local":{"models":{"model":{"limit":{"input":48000}}}}},"plugin":["existing"]}`},
+	}
+	if err := c.prepareOpenCodeLocalBudget(ctx, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Local.ContextTokens != 65536 || cfg.Local.OutputTokens != 2048 {
+		t.Fatalf("context=%d output=%d", cfg.Local.ContextTokens, cfg.Local.OutputTokens)
+	}
+	for _, expected := range []string{`"context":65536`, `"input":48000`, `"output":2048`, `"plugin":["existing"]`} {
+		if !strings.Contains(cfg.Env["OPENCODE_CONFIG_CONTENT"], expected) {
+			t.Errorf("launch config missing %s: %s", expected, cfg.Env["OPENCODE_CONFIG_CONTENT"])
+		}
+	}
+}
 
 func TestResolveExecutionConfigRejectsClaudeLocalRouting(t *testing.T) {
 	c, _ := New(Options{Store: openTempStore(t)})

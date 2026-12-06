@@ -76,18 +76,29 @@ func testOpenCodeTerminalModel(t *testing.T, cli, binaryEnv string, useTLS bool)
 		}
 	})
 	var requests atomic.Int32
+	var bounded atomic.Int32
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/chat/completions" {
 			http.NotFound(w, r)
 			return
 		}
 		var request struct {
-			Model string `json:"model"`
+			Model               string `json:"model"`
+			MaxTokens           int    `json:"max_tokens"`
+			MaxCompletionTokens int    `json:"max_completion_tokens"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Model != "openai/qwen3.8-vLLM" || r.Header.Get("Authorization") != "Bearer fixture-key" {
 			t.Errorf("incorrect model, authorization or request: model=%q err=%v", request.Model, err)
 			w.WriteHeader(http.StatusBadRequest)
 			return
+		}
+		if output := max(request.MaxTokens, request.MaxCompletionTokens); output > 0 {
+			if 33537+output > 65536 {
+				t.Errorf("terminal requested %d output tokens for a 65536-token model", output)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			bounded.Add(1)
 		}
 		requests.Add(1)
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -164,8 +175,8 @@ func testOpenCodeTerminalModel(t *testing.T, cli, binaryEnv string, useTLS bool)
 		case chunk := <-output:
 			screen.WriteString(chunk)
 			if strings.Contains(screen.String(), "trusted-terminal-ok") {
-				if requests.Load() == 0 {
-					t.Fatal("terminal rendered a response without reaching the model fixture")
+				if bounded.Load() == 0 {
+					t.Fatal("terminal model request did not set a safe output limit")
 				}
 				return
 			}
