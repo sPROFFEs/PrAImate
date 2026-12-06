@@ -1,12 +1,39 @@
 package core
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"testing"
 )
+
+func TestOpenCodeInteractiveArgsKeepModelAndResume(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses a POSIX executable")
+	}
+	for _, test := range []struct {
+		name, help string
+		want       []string
+	}{
+		{"v1", "FLAGS\n  --model        Model", []string{"--model", "provider/model", "--continue"}},
+		{"v2", "FLAGS\n  --standalone  Private runtime\nSUBCOMMANDS\n  mini          Start the minimal interactive interface", []string{"mini", "--standalone", "--model", "provider/model", "--continue"}},
+		{"v2-root-model", "FLAGS\n  --model, -m   Model\n  --standalone  Private runtime\nSUBCOMMANDS\n  mini          Start the minimal interactive interface", []string{"--standalone", "--model", "provider/model", "--continue"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			bin := filepath.Join(root, "opencode")
+			body := "#!/bin/sh\ncat <<'HELP'\n" + test.help + "\nHELP\n"
+			if err := os.WriteFile(bin, []byte(body), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if got := OpenCodeInteractiveArgs(context.Background(), bin, root, []string{"--model", "provider/model", "--continue"}); !reflect.DeepEqual(got, test.want) {
+				t.Errorf("launch args = %v, want %v", got, test.want)
+			}
+		})
+	}
+}
 
 func TestInteractiveCLICommand(t *testing.T) {
 	for _, cli := range []string{"claude", "openclaude", "codex", "opencode", "praimate-code", "praimate-cli", "copilot", "antigravity"} {

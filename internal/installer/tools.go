@@ -3,7 +3,6 @@ package installer
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -31,14 +30,7 @@ const (
 	// install is isolated from the user's Python environment.
 	ToolGraphify ToolID = "graphify"
 	ToolREA      ToolID = "rea"
-	// ToolGstack is Garry Tan's skill pack. It is not a normal binary
-	// helper: setup installs slash-command skills into supported hosts
-	// (Claude Code, Codex, OpenCode, etc.). PrAImate keeps the git checkout
-	// under clade/tools/gstack and runs upstream setup from there.
-	ToolGstack ToolID = "gstack"
-	// ToolScrapeGraph installs a tiny PrAImate wrapper around ScrapeGraphAI's
-	// Python packages so every agent can call `scrapegraph-search`.
-	ToolScrapeGraph ToolID = "scrapegraph"
+	ToolGstack   ToolID = "gstack"
 	// ToolPraimateCode is PrAImate Code — our version-pinned, rebranded
 	// build of OpenCode. Unlike the others it isn't pip/npm installable;
 	// the install downloads the prebuilt standalone binary from our
@@ -97,13 +89,7 @@ func KnownTools() []Tool {
 			ID:          ToolGstack,
 			Label:       "gstack (AI workflow skill pack)",
 			Binary:      "gstack",
-			InstallHint: "git clone + ./setup --host auto   (needs git + bun; skills work in Claude/Codex/OpenCode/Gemini, not DeepSeek)",
-		},
-		{
-			ID:          ToolScrapeGraph,
-			Label:       "ScrapeGraphAI search helper",
-			Binary:      "scrapegraph-search",
-			InstallHint: "uv venv + scrapegraphai/scrapegraph-py   (set SGAI_API_KEY for API mode, or SCRAPEGRAPH_LLM_MODEL for OSS/local mode)",
+			InstallHint: "Install the verified skill pack with Bash and Bun.",
 		},
 		{
 			ID:          ToolPraimateStudio,
@@ -124,6 +110,15 @@ func KnownTools() []Tool {
 func DetectTools(ctx context.Context) []Tool {
 	tools := KnownTools()
 	for i := range tools {
+		if tools[i].ID == ToolGstack {
+			if dir, pkg, err := CurrentManagedPackage(ToolGstack); err == nil {
+				tools[i].Binary = filepath.Join(dir, filepath.FromSlash(pkg.Entry))
+				tools[i].Version = pkg.Version
+				tools[i].Source = pkg.Source
+				tools[i].Available = true
+				continue
+			}
+		}
 		if tools[i].ID == ToolREA {
 			detectREA(ctx, &tools[i])
 			continue
@@ -545,45 +540,9 @@ func allToolMethods(tool ToolID, _ Action, current OS) []Method {
 	case ToolScrapling:
 		return []Method{managedPackageMethod(ToolScrapling)}
 	case ToolGstack:
-		// gstack's upstream setup is a bash script that installs skills
-		// into whichever supported hosts it detects. The README's broad
-		// support list includes Claude Code, Codex, OpenCode and Gemini.
-		// DeepSeek-TUI is not a gstack host today, so this stays a skill
-		// pack tool rather than a generic runtime helper.
-		//
-		// GSTACK_SKIP_* prevents setup from making system package-manager
-		// changes (fonts/coreutils). PrAImate should install the skill pack,
-		// not mutate the host OS behind the user's back.
-		return []Method{
-			{
-				ID:    "bash",
-				Label: "git clone + gstack setup into detected supported hosts",
-				Command: "git clone --single-branch --depth 1 https://github.com/garrytan/gstack.git <managed>/repo && " +
-					"cd <managed>/repo && GSTACK_SKIP_FONTS=1 GSTACK_SKIP_COREUTILS=1 ./setup --host auto --no-team -q",
-				ManagedPrefix:    "gstack",
-				ManagedPrefixPkg: "https://github.com/garrytan/gstack.git",
-				Recommended:      true,
-				Prereqs:          []string{"bash", "git", "bun"},
-			},
-		}
-	case ToolScrapeGraph:
-		// scrapegraphai does not expose a stable console script we can
-		// rely on. Install the packages into a PrAImate-owned venv and write
-		// our own small `scrapegraph-search` wrapper. The wrapper supports
-		// ScrapeGraphAI v2 API mode (SGAI_API_KEY) and OSS SearchGraph mode
-		// (local/Ollama-capable via SCRAPEGRAPH_LLM_MODEL).
-		const pkgs = "scrapegraphai scrapegraph-py>=2.1.0"
-		return []Method{
-			{
-				ID:               "uv",
-				Label:            "uv venv (Python 3.12) + PrAImate search wrapper",
-				Command:          "uv venv --python 3.12 <managed>/venv && uv pip install --upgrade --python <managed>/venv/{bin,Scripts}/python --index-url=https://pypi.org/simple/ scrapegraphai 'scrapegraph-py>=2.1.0'",
-				ManagedPrefix:    "scrapegraph",
-				ManagedPrefixPkg: pkgs,
-				Recommended:      true,
-				Prereqs:          []string{"uv"},
-			},
-		}
+		method := managedPackageMethod(ToolGstack)
+		method.Prereqs = []string{"bash", "bun"}
+		return []Method{method}
 	case ToolPraimateCode:
 		return praimateCodeMethods(current)
 	case ToolPraimateStudio:
@@ -891,106 +850,6 @@ func installUvIntoManagedPrefix(ctx context.Context, m Method, extraEnv []string
 	return nil
 }
 
-func installGstackIntoManagedPrefix(ctx context.Context, m Method, extraEnv []string, stdout, stderr io.Writer) error {
-	prefix, err := ManagedToolPrefix(m.ManagedPrefix)
-	if err != nil {
-		return err
-	}
-	repo := filepath.Join(prefix, "repo")
-	binDir := filepath.Join(prefix, "bin")
-	for _, d := range []string{prefix, binDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			return fmt.Errorf("create %s: %w", d, err)
-		}
-	}
-
-	if _, err := os.Stat(filepath.Join(repo, ".git")); err == nil {
-		fmt.Fprintf(stdout, "→ updating gstack checkout: %s\n", repo)
-		if err := runToolCommand(ctx, stdout, stderr, "", extraEnv,
-			"git", "-C", repo, "pull", "--ff-only"); err != nil {
-			return err
-		}
-	} else {
-		fmt.Fprintf(stdout, "→ cloning gstack into PrAImate-managed prefix: %s\n", repo)
-		if err := os.RemoveAll(repo); err != nil {
-			return fmt.Errorf("clean stale gstack checkout %s: %w", repo, err)
-		}
-		if err := runToolCommand(ctx, stdout, stderr, "", extraEnv,
-			"git", "clone", "--single-branch", "--depth", "1", m.ManagedPrefixPkg, repo); err != nil {
-			return err
-		}
-	}
-
-	setupEnv := append([]string{}, extraEnv...)
-	setupEnv = append(setupEnv,
-		"GSTACK_SKIP_FONTS=1",
-		"GSTACK_SKIP_COREUTILS=1",
-		"CI=1",
-	)
-	fmt.Fprintln(stdout, "→ running gstack setup for detected supported hosts...")
-	if err := runToolCommand(ctx, stdout, stderr, repo, setupEnv,
-		"bash", "./setup", "--host", "auto", "--no-team", "-q"); err != nil {
-		return err
-	}
-	if err := writeGstackWrapper(binDir, repo); err != nil {
-		return err
-	}
-	bin := filepath.Join(binDir, "gstack")
-	if runtime.GOOS == "windows" {
-		bin += ".cmd"
-	}
-	if _, err := probeToolVersion(ctx, bin); err != nil {
-		return fmt.Errorf("verify gstack wrapper: %w", err)
-	}
-	fmt.Fprintf(stdout, "✓ gstack skills installed; detection wrapper at %s\n", bin)
-	return nil
-}
-
-func installScrapeGraphIntoManagedVenv(ctx context.Context, m Method, extraEnv []string, stdout, stderr io.Writer) error {
-	prefix, err := ManagedToolPrefix(m.ManagedPrefix)
-	if err != nil {
-		return err
-	}
-	venv := filepath.Join(prefix, "venv")
-	binDir := filepath.Join(prefix, "bin")
-	for _, d := range []string{prefix, binDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			return fmt.Errorf("create %s: %w", d, err)
-		}
-	}
-
-	fmt.Fprintf(stdout, "→ creating ScrapeGraphAI venv: %s\n", venv)
-	if err := runToolCommand(ctx, stdout, stderr, "", extraEnv,
-		"uv", "venv", "--allow-existing", "--python", "3.12", venv); err != nil {
-		return err
-	}
-	python := managedVenvPython(venv)
-	installEnv := append([]string{}, extraEnv...)
-	installEnv = append(installEnv, "UV_INDEX_URL=https://pypi.org/simple/")
-	args := []string{
-		"pip", "install", "--upgrade",
-		"--python", python,
-		"--index-url=https://pypi.org/simple/",
-	}
-	args = append(args, strings.Fields(m.ManagedPrefixPkg)...)
-	fmt.Fprintln(stdout, "→ installing scrapegraphai + scrapegraph-py into managed venv...")
-	if err := runToolCommand(ctx, stdout, stderr, "", installEnv, "uv", args...); err != nil {
-		return err
-	}
-	if err := writeScrapeGraphWrapper(prefix, binDir, python); err != nil {
-		return err
-	}
-	bin := filepath.Join(binDir, "scrapegraph-search")
-	if runtime.GOOS == "windows" {
-		bin += ".cmd"
-	}
-	if _, err := probeToolVersion(ctx, python, filepath.Join(prefix, "scrapegraph-search.py")); err != nil {
-		return fmt.Errorf("verify ScrapeGraphAI: %w", err)
-	}
-	fmt.Fprintf(stdout, "✓ ScrapeGraphAI installed; binary at %s\n", bin)
-	return nil
-}
-
 func runToolCommand(ctx context.Context, stdout, stderr io.Writer, dir string, env []string, name string, args ...string) error {
 	if name == "git" {
 		args = gitutil.DisableSSLVerifyForInternalHostOrOrigin(ctx, dir, args...)
@@ -1007,182 +866,4 @@ func runToolCommand(ctx context.Context, stdout, stderr io.Writer, dir string, e
 		return fmt.Errorf("%s: %w\n%s", name, err, cap.String())
 	}
 	return nil
-}
-
-func validVersionLabel(version string) bool {
-	return version != "" && !strings.ContainsFunc(version, func(r rune) bool {
-		return !(r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || strings.ContainsRune(".+-", r))
-	})
-}
-
-func writeGstackWrapper(binDir, repo string) error {
-	if err := os.MkdirAll(binDir, 0o755); err != nil {
-		return fmt.Errorf("create gstack bin dir: %w", err)
-	}
-	version := "gstack skill pack (managed by PrAImate)"
-	if raw, err := os.ReadFile(filepath.Join(repo, "package.json")); err == nil {
-		var pkg struct{ Version string }
-		if json.Unmarshal(raw, &pkg) == nil && validVersionLabel(pkg.Version) {
-			version = "gstack " + pkg.Version
-		}
-	}
-	unix := "#!/usr/bin/env sh\n" +
-		"if [ \"${1:-}\" = \"--version\" ]; then\n" +
-		"  printf '%s\\n' " + shellQuote(version) + "\n" +
-		"  exit 0\n" +
-		"fi\n" +
-		"printf '%s\\n' 'gstack is installed as AI-agent skills via PrAImate.'\n" +
-		"printf '%s\\n' 'Use the gstack slash commands inside supported hosts: Claude Code, Codex, OpenCode, Gemini CLI.'\n" +
-		"printf '%s\\n' 'DeepSeek-TUI is not a documented gstack host.'\n" +
-		"printf 'source: %s\\n' " + shellQuote(repo) + "\n"
-	if err := os.WriteFile(filepath.Join(binDir, "gstack"), []byte(unix), 0o755); err != nil {
-		return fmt.Errorf("write gstack wrapper: %w", err)
-	}
-	cmd := "@echo off\r\n" +
-		"if \"%~1\"==\"--version\" (\r\n" +
-		"  echo " + version + "\r\n" +
-		"  exit /b 0\r\n" +
-		")\r\n" +
-		"echo gstack is installed as AI-agent skills via PrAImate.\r\n" +
-		"echo Use the gstack slash commands inside supported hosts: Claude Code, Codex, OpenCode, Gemini CLI.\r\n" +
-		"echo DeepSeek-TUI is not a documented gstack host.\r\n"
-	if err := os.WriteFile(filepath.Join(binDir, "gstack.cmd"), []byte(cmd), 0o755); err != nil {
-		return fmt.Errorf("write gstack Windows wrapper: %w", err)
-	}
-	return nil
-}
-
-func writeScrapeGraphWrapper(prefix, binDir, python string) error {
-	scriptPath := filepath.Join(prefix, "scrapegraph-search.py")
-	if err := os.WriteFile(scriptPath, []byte(scrapeGraphSearchPython()), 0o644); err != nil {
-		return fmt.Errorf("write scrapegraph-search.py: %w", err)
-	}
-	unix := "#!/usr/bin/env sh\nexec " + shellQuote(python) + " " + shellQuote(scriptPath) + " \"$@\"\n"
-	if err := os.WriteFile(filepath.Join(binDir, "scrapegraph-search"), []byte(unix), 0o755); err != nil {
-		return fmt.Errorf("write scrapegraph-search wrapper: %w", err)
-	}
-	cmd := "@echo off\r\nsetlocal DisableDelayedExpansion\r\n" + quoteBatchPath(python) + " " + quoteBatchPath(scriptPath) + " %*\r\n"
-	if err := os.WriteFile(filepath.Join(binDir, "scrapegraph-search.cmd"), []byte(cmd), 0o755); err != nil {
-		return fmt.Errorf("write scrapegraph-search Windows wrapper: %w", err)
-	}
-	return nil
-}
-
-func quoteBatchPath(path string) string {
-	return `"` + strings.ReplaceAll(path, "%", "%%") + `"`
-}
-
-func managedVenvPython(venv string) string {
-	if runtime.GOOS == "windows" {
-		return filepath.Join(venv, "Scripts", "python.exe")
-	}
-	return filepath.Join(venv, "bin", "python")
-}
-
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
-}
-
-func scrapeGraphSearchPython() string {
-	return `#!/usr/bin/env python3
-import argparse
-from importlib.metadata import PackageNotFoundError, version
-import json
-import os
-import sys
-
-
-def parse_args():
-    p = argparse.ArgumentParser(
-        prog="scrapegraph-search",
-        description="Search/scrape helper backed by ScrapeGraphAI. Prints JSON."
-    )
-    p.add_argument("query", nargs="*", help="search query or URL task")
-    p.add_argument("--prompt", help="explicit extraction prompt; defaults to the query")
-    p.add_argument("--mode", choices=("auto", "api", "oss"), default=os.getenv("SCRAPEGRAPH_MODE", "auto"))
-    p.add_argument("--results", type=int, default=int(os.getenv("SCRAPEGRAPH_RESULTS", "5")))
-    p.add_argument("--version", action="store_true")
-    return p.parse_args()
-
-
-def json_default(value):
-    try:
-        return vars(value)
-    except TypeError:
-        return str(value)
-
-
-def emit(payload):
-    print(json.dumps(payload, ensure_ascii=False, indent=2, default=json_default))
-
-
-def run_api(prompt, results):
-    key = os.getenv("SGAI_API_KEY")
-    if not key:
-        raise RuntimeError("SGAI_API_KEY is required for ScrapeGraphAI API mode")
-    try:
-        from scrapegraph_py import Client
-        client = Client(api_key=key)
-        return client.search(query=prompt, num_results=results)
-    except ImportError:
-        from scrapegraph_py import ScrapeGraphAI
-        client = ScrapeGraphAI(api_key=key)
-        return client.search(query=prompt, num_results=results)
-
-
-def run_oss(prompt):
-    from scrapegraphai.graphs import SearchGraph
-
-    model = os.getenv("SCRAPEGRAPH_LLM_MODEL", "ollama/llama3.2")
-    tokens = int(os.getenv("SCRAPEGRAPH_MODEL_TOKENS", "8192"))
-    config = {
-        "llm": {
-            "model": model,
-            "model_tokens": tokens,
-        },
-        "embeddings": {
-            "model": os.getenv("SCRAPEGRAPH_EMBEDDINGS_MODEL", "ollama/nomic-embed-text"),
-        },
-        "verbose": os.getenv("SCRAPEGRAPH_VERBOSE", "false").lower() == "true",
-        "headless": True,
-    }
-    if os.getenv("SERPER_API_KEY"):
-        config["search_engine"] = "serper"
-    if os.getenv("SCRAPEGRAPH_SEARCH_ENGINE"):
-        config["search_engine"] = os.getenv("SCRAPEGRAPH_SEARCH_ENGINE")
-    os.environ.setdefault("SCRAPEGRAPHAI_TELEMETRY_ENABLED", "false")
-    graph = SearchGraph(prompt=prompt, config=config)
-    return graph.run()
-
-
-def main():
-    args = parse_args()
-    if args.version:
-        try:
-            print(f"scrapegraph-search (scrapegraphai {version('scrapegraphai')}, SDK {version('scrapegraph-py')})")
-        except PackageNotFoundError as exc:
-            print(f"scrapegraph-search: reinstall the managed tool; missing {exc.name}", file=sys.stderr)
-            return 1
-        return 0
-    query = " ".join(args.query).strip()
-    prompt = (args.prompt or query).strip()
-    if not prompt:
-        print("scrapegraph-search: query or --prompt is required", file=sys.stderr)
-        return 2
-    try:
-        if args.mode == "api" or (args.mode == "auto" and os.getenv("SGAI_API_KEY")):
-            emit({"mode": "api", "query": query or prompt, "result": run_api(prompt, args.results)})
-        else:
-            emit({"mode": "oss", "query": query or prompt, "result": run_oss(prompt)})
-    except Exception as exc:
-        print("scrapegraph-search failed: " + str(exc), file=sys.stderr)
-        if args.mode == "auto" and not os.getenv("SGAI_API_KEY"):
-            print("hint: set SGAI_API_KEY for ScrapeGraphAI API mode, or configure OSS mode with SCRAPEGRAPH_LLM_MODEL/SERPER_API_KEY", file=sys.stderr)
-        return 1
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
-`
 }

@@ -503,14 +503,13 @@ The UI no longer shows a second duplicate item for a source-built copy.
 Detection resolves the installed binary regardless of whether it came from a
 release asset or a local source build.
 
-**Managed tools** includes Graphify, gstack, ScrapeGraphAI, REA and Scrapling.
-Graphify prefers the bundled build when present and has an explicit pinned uv
-fallback. ScrapeGraphAI uses a managed Python 3.12 environment. gstack needs Git,
-Bash and Bun.
+**Managed tools** includes Graphify, gstack, REA and Scrapling. Graphify prefers
+the bundled build when present and has a pinned uv fallback. The verified gstack
+package uses Bash and Bun to install skills into detected hosts.
 
-REA and Scrapling can install from PrAImate's versioned packages. Verify,
-import and install a local package with **Import package…** or
-`praimate --install-tool TOOL --from-file PATH --offline`. Installation verifies
+**Package options → Install from file…** installs a matching asset that you
+already downloaded from a PrAImate release. The usual **Install…** button
+downloads the package for you. REA and Scrapling installation verifies
 the tool's stdio connection, registers it in MCP and preserves its enabled
 state across updates. Reopen a terminal to reload its MCP configuration.
 On Server, tools run on the server host. See the [Managed tools guide](MANAGED-TOOLS.md).

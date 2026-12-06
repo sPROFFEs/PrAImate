@@ -16,6 +16,7 @@ case "$tool" in
   graphify) upstream=https://github.com/Graphify-Labs/graphify; legacy=third_party/graphify ;;
   rea) upstream=https://github.com/morluto/rea; legacy= ;;
   scrapling) upstream=https://github.com/D4Vinci/Scrapling; legacy= ;;
+  gstack) upstream=https://github.com/garrytan/gstack; legacy= ;;
   *) usage ;;
 esac
 branch="refs/heads/vendor/$tool"
@@ -24,7 +25,7 @@ case "$operation" in
     [ "$#" -le 5 ] && [ "$#" -ge 4 ] || usage
     ver="$3"
     upstream_commit="$4"
-    [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$upstream_commit" =~ ^[0-9a-f]{40}$ ]] || usage
+    [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ && "$upstream_commit" =~ ^[0-9a-f]{40}$ ]] || usage
     tag="refs/tags/vendor/$tool/v$ver"
     if git show-ref --verify --quiet "$tag"; then
       echo "$tag already exists. Inspect it before changing the version pin." >&2
@@ -99,7 +100,7 @@ with open(sys.argv[1]) as file:
     source = json.load(file)["source"]
 commit = source["vendor_commit"]
 ref = source["vendor_tag"]
-if not re.fullmatch(r"[a-f0-9]{40}", commit) or not re.fullmatch(r"vendor/[a-z-]+/v[0-9]+\.[0-9]+\.[0-9]+", ref):
+if not re.fullmatch(r"[a-f0-9]{40}", commit) or not re.fullmatch(r"vendor/[a-z-]+/v[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?", ref):
     sys.exit("Invalid vendor source pin")
 print(commit, ref, source.get("bootstrap_tree", "-"))
 PY

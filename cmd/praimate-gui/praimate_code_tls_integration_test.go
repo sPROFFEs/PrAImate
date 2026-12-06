@@ -22,15 +22,24 @@ import (
 // Run the actual Code PTY with core routing, accepted TLS and the usage plugin.
 // A headless JSON completion alone does not exercise the TUI's server worker.
 func TestPraimateCodeTerminalAcceptedTLS(t *testing.T) {
-	bin := os.Getenv("PRAIMATE_TEST_CODE_BINARY")
+	testOpenCodeTerminalModel(t, "praimate-code", "PRAIMATE_TEST_CODE_BINARY", true)
+}
+
+func TestOpenCodeTerminalSelectedModel(t *testing.T) {
+	testOpenCodeTerminalModel(t, "opencode", "PRAIMATE_TEST_OPENCODE_BINARY", false)
+}
+
+func testOpenCodeTerminalModel(t *testing.T, cli, binaryEnv string, useTLS bool) {
+	t.Helper()
+	bin := os.Getenv(binaryEnv)
 	if bin == "" {
-		t.Skip("set PRAIMATE_TEST_CODE_BINARY to test the compiled Code terminal")
+		t.Skipf("set %s to test the installed %s terminal", binaryEnv, cli)
 	}
 	if runtime.GOOS == "windows" {
 		t.Skip("isolated runtime fixture currently uses a POSIX symlink")
 	}
 	if !filepath.IsAbs(bin) {
-		t.Fatal("PRAIMATE_TEST_CODE_BINARY must be absolute")
+		t.Fatalf("%s must be absolute", binaryEnv)
 	}
 	app := assistantAppFixture(t)
 	root := t.TempDir()
@@ -49,20 +58,25 @@ func TestPraimateCodeTerminalAcceptedTLS(t *testing.T) {
 	if err := os.MkdirAll(managed, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(bin, filepath.Join(managed, "praimate-code")); err != nil {
+	if err := os.Symlink(bin, filepath.Join(managed, cli)); err != nil {
 		t.Fatal(err)
 	}
-	old, oldErr := core.GetCLIAdapter("praimate-code")
-	core.RegisterCLIAdapter(core.NewPraimateCodeAdapter())
+	t.Setenv("PATH", managed+string(os.PathListSeparator)+os.Getenv("PATH"))
+	old, oldErr := core.GetCLIAdapter(cli)
+	if cli == "praimate-code" {
+		core.RegisterCLIAdapter(core.NewPraimateCodeAdapter())
+	} else {
+		core.RegisterCLIAdapter(core.NewOpenCodeAdapter())
+	}
 	t.Cleanup(func() {
 		if oldErr == nil {
 			core.RegisterCLIAdapter(old)
 		} else {
-			core.UnregisterCLIAdapter("praimate-code")
+			core.UnregisterCLIAdapter(cli)
 		}
 	})
 	var requests atomic.Int32
-	backend := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/chat/completions" {
 			http.NotFound(w, r)
 			return
@@ -78,22 +92,28 @@ func TestPraimateCodeTerminalAcceptedTLS(t *testing.T) {
 		requests.Add(1)
 		w.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprint(w, "data: {\"id\":\"fixture\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"openai/qwen3.8-vLLM\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"trusted-terminal-ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
-	}))
-	defer backend.Close()
+	})
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
-	cert, err := hosttls.Inspect(ctx, backend.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := app.core.TrustLocalHostCertificate(ctx, backend.URL, cert.PEM); err != nil {
-		t.Fatal(err)
+	backend := httptest.NewUnstartedServer(handler)
+	defer backend.Close()
+	if useTLS {
+		backend.StartTLS()
+		cert, err := hosttls.Inspect(ctx, backend.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := app.core.TrustLocalHostCertificate(ctx, backend.URL, cert.PEM); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		backend.Start()
 	}
 	project := filepath.Join(root, "project")
 	if err := os.Mkdir(project, 0700); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := app.core.ResolveExecutionConfig(ctx, core.ExecutionRequest{Surface: core.SurfaceTerminal, CLI: "praimate-code", Cwd: project, Local: &core.ChatLocalEndpoint{Endpoint: backend.URL, Model: "openai/qwen3.8-vLLM", APIKey: "fixture-key"}})
+	cfg, err := app.core.ResolveExecutionConfig(ctx, core.ExecutionRequest{Surface: core.SurfaceTerminal, CLI: cli, Cwd: project, Local: &core.ChatLocalEndpoint{Endpoint: backend.URL, Model: "openai/qwen3.8-vLLM", APIKey: "fixture-key"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,13 +132,13 @@ func TestPraimateCodeTerminalAcceptedTLS(t *testing.T) {
 	config["model"], config["small_model"], config["snapshot"] = cfg.Model, cfg.Model, false
 	raw, _ := json.Marshal(config)
 	cfg.Env["OPENCODE_CONFIG_CONTENT"] = string(raw)
-	usage, err := app.core.BeginTerminalUsage(ctx, "praimate-code", cfg.Model, cfg.Env)
+	usage, err := app.core.BeginTerminalUsage(ctx, cli, cfg.Model, cfg.Env)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer usage.Close()
 	env := appendEnvMap(appendEnvMap(nil, cfg.Env), usage.Env)
-	name, args, err := terminalCommand("praimate-code", cfg.Model)
+	name, args, err := terminalCommand(cli, cfg.Model)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,12 +165,12 @@ func TestPraimateCodeTerminalAcceptedTLS(t *testing.T) {
 			screen.WriteString(chunk)
 			if strings.Contains(screen.String(), "trusted-terminal-ok") {
 				if requests.Load() == 0 {
-					t.Fatal("terminal rendered a response without reaching the HTTPS fixture")
+					t.Fatal("terminal rendered a response without reaching the model fixture")
 				}
 				return
 			}
 		case <-ctx.Done():
-			t.Fatalf("Code PTY did not complete over accepted HTTPS (requests=%d, server error=%v): %v", requests.Load(), strings.Contains(screen.String(), "Unexpected server error"), ctx.Err())
+			t.Fatalf("%s PTY did not complete with the selected model (requests=%d, server error=%v): %v", cli, requests.Load(), strings.Contains(screen.String(), "Unexpected server error"), ctx.Err())
 		}
 	}
 }

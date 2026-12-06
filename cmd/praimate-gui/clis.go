@@ -21,15 +21,17 @@ import (
 
 // CLIBackend is one wrapped CLI with its detection status.
 type CLIBackend struct {
-	SupportedVersion string `json:"supportedVersion,omitempty"`
-	Source           string `json:"source,omitempty"`
-	ID               string `json:"id"`
-	Label            string `json:"label"`
-	Binary           string `json:"binary"`
-	Installed        bool   `json:"installed"`
-	Version          string `json:"version,omitempty"`
-	ProbeError       string `json:"probeError,omitempty"`
-	InstallHint      string `json:"installHint,omitempty"`
+	CanInstallFromFile bool   `json:"canInstallFromFile,omitempty"`
+	CanRollback        bool   `json:"canRollback,omitempty"`
+	SupportedVersion   string `json:"supportedVersion,omitempty"`
+	Source             string `json:"source,omitempty"`
+	ID                 string `json:"id"`
+	Label              string `json:"label"`
+	Binary             string `json:"binary"`
+	Installed          bool   `json:"installed"`
+	Version            string `json:"version,omitempty"`
+	ProbeError         string `json:"probeError,omitempty"`
+	InstallHint        string `json:"installHint,omitempty"`
 }
 
 // ListCLIBackends detects every known CLI (8s probe each, parallel via
@@ -50,13 +52,15 @@ func (a *App) ListCLIBackends() ([]CLIBackend, error) {
 		}
 		out = append(out, CLIBackend{
 			SupportedVersion: supported, Source: source,
-			ID:          string(ag.ID),
-			Label:       ag.Label,
-			Binary:      ag.Binary,
-			Installed:   ag.Available,
-			Version:     ag.Version,
-			ProbeError:  ag.ProbeError,
-			InstallHint: ag.InstallHint,
+			CanInstallFromFile: supported != "" && installer.CanInstallLocalPackage(installer.ToolPraimateCode),
+			CanRollback:        supported != "" && installer.CanRollbackManagedPackage(installer.ToolPraimateCode),
+			ID:                 string(ag.ID),
+			Label:              ag.Label,
+			Binary:             ag.Binary,
+			Installed:          ag.Available,
+			Version:            ag.Version,
+			ProbeError:         ag.ProbeError,
+			InstallHint:        ag.InstallHint,
 		})
 	}
 	return out, nil
@@ -171,16 +175,18 @@ func (e *installError) Error() string {
 // ManagedTool mirrors installer.Tool for the CLIs tab's tools section.
 // praimate-code is excluded — it has its own dedicated row.
 type ManagedTool struct {
-	MCPState         string `json:"mcpState,omitempty"`
-	SupportedVersion string `json:"supportedVersion,omitempty"`
-	Source           string `json:"source,omitempty"`
-	ID               string `json:"id"`
-	Label            string `json:"label"`
-	Binary           string `json:"binary"`
-	Installed        bool   `json:"installed"`
-	Version          string `json:"version,omitempty"`
-	InstallHint      string `json:"installHint,omitempty"`
-	ProbeError       string `json:"probeError,omitempty"`
+	CanInstallFromFile bool   `json:"canInstallFromFile,omitempty"`
+	CanRollback        bool   `json:"canRollback,omitempty"`
+	MCPState           string `json:"mcpState,omitempty"`
+	SupportedVersion   string `json:"supportedVersion,omitempty"`
+	Source             string `json:"source,omitempty"`
+	ID                 string `json:"id"`
+	Label              string `json:"label"`
+	Binary             string `json:"binary"`
+	Installed          bool   `json:"installed"`
+	Version            string `json:"version,omitempty"`
+	InstallHint        string `json:"installHint,omitempty"`
+	ProbeError         string `json:"probeError,omitempty"`
 }
 
 // ListManagedTools detects the PrAImate-managed helper tools.
@@ -218,6 +224,7 @@ func (a *App) ListManagedTools() ([]ManagedTool, error) {
 		}
 		out = append(out, ManagedTool{
 			SupportedVersion: installer.SupportedPackageVersion(t.ID), Source: t.Source, MCPState: mcpState,
+			CanInstallFromFile: installer.CanInstallLocalPackage(t.ID), CanRollback: installer.CanRollbackManagedPackage(t.ID),
 			ID: string(t.ID), Label: t.Label, Binary: t.Binary,
 			Installed: t.Available, Version: t.Version, InstallHint: t.InstallHint, ProbeError: t.ProbeError,
 		})

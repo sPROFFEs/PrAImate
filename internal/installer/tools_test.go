@@ -67,54 +67,17 @@ func TestToolCatalog_GraphifyBundledMethod(t *testing.T) {
 }
 
 func TestToolCatalog_GstackShape(t *testing.T) {
-	got := allToolMethods(ToolGstack, ActionInstall, OSLinux)
-	if len(got) != 1 {
-		t.Fatalf("gstack got %d methods, want exactly 1", len(got))
+	methods := ToolMethods(ToolGstack, ActionInstall, DetectOS())
+	if len(methods) != 1 || methods[0].ID != "package" || methods[0].ManagedPrefix != "gstack" {
+		t.Fatalf("expected the verified gstack package method, got %+v", methods)
 	}
-	m := got[0]
-	if m.ID != "bash" {
-		t.Errorf("gstack ID=%q, want bash", m.ID)
-	}
-	if m.ManagedPrefix != "gstack" {
-		t.Errorf("gstack ManagedPrefix=%q, want gstack", m.ManagedPrefix)
-	}
-	if !strings.Contains(m.ManagedPrefixPkg, "github.com/garrytan/gstack") {
-		t.Errorf("gstack ManagedPrefixPkg=%q, want upstream repo URL", m.ManagedPrefixPkg)
-	}
-	for _, want := range []string{"GSTACK_SKIP_FONTS=1", "GSTACK_SKIP_COREUTILS=1", "--host auto"} {
-		if !strings.Contains(m.Command, want) {
-			t.Errorf("gstack command missing %q: %s", want, m.Command)
+	for _, tool := range []string{"bash", "bun"} {
+		if !containsString(methods[0].Prereqs, tool) {
+			t.Errorf("missing gstack prerequisite %s", tool)
 		}
 	}
-	for _, want := range []string{"git", "bun"} {
-		if !containsString(m.Prereqs, want) {
-			t.Errorf("gstack prereqs = %v, want %s", m.Prereqs, want)
-		}
-	}
-}
-
-func TestToolCatalog_ScrapeGraphShape(t *testing.T) {
-	got := allToolMethods(ToolScrapeGraph, ActionInstall, OSLinux)
-	if len(got) != 1 {
-		t.Fatalf("scrapegraph got %d methods, want exactly 1", len(got))
-	}
-	m := got[0]
-	if m.ID != "uv" {
-		t.Errorf("scrapegraph ID=%q, want uv", m.ID)
-	}
-	if m.ManagedPrefix != "scrapegraph" {
-		t.Errorf("scrapegraph ManagedPrefix=%q, want scrapegraph", m.ManagedPrefix)
-	}
-	for _, want := range []string{"scrapegraphai", "scrapegraph-py"} {
-		if !strings.Contains(m.ManagedPrefixPkg, want) {
-			t.Errorf("scrapegraph ManagedPrefixPkg=%q, want %s", m.ManagedPrefixPkg, want)
-		}
-	}
-	if !strings.Contains(m.Command, "--index-url=https://pypi.org/simple/") {
-		t.Errorf("scrapegraph command missing pinned index URL: %s", m.Command)
-	}
-	if !containsString(m.Prereqs, "uv") {
-		t.Errorf("scrapegraph prereqs = %v, want uv", m.Prereqs)
+	if len(allToolMethods(ToolID("scrapegraph"), ActionInstall, OSLinux)) > 0 {
+		t.Fatal("ScrapeGraph is still offered for installation")
 	}
 }
 
@@ -141,9 +104,8 @@ func TestKnownTools_AllExpectedPresent(t *testing.T) {
 		t.Fatal("KnownTools returned empty catalog")
 	}
 	want := map[ToolID]string{
-		ToolGraphify:    "graphify",
-		ToolGstack:      "gstack",
-		ToolScrapeGraph: "scrapegraph-search",
+		ToolGraphify: "graphify",
+		ToolGstack:   "gstack",
 	}
 	for _, x := range got {
 		bin, ok := want[x.ID]

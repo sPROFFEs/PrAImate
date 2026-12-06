@@ -7,6 +7,10 @@ import (
 	"syscall"
 )
 
+func OpenCodeInteractiveProcess(binary string, _ []string) (string, *syscall.SysProcAttr, error) {
+	return binary, nil, nil
+}
+
 // hideConsole is a no-op on non-Windows platforms — children inherit
 // the parent's stdio without spawning a window. See procattr_windows.go.
 // It DOES set the process to its own group so context cancellation

@@ -72,7 +72,7 @@ func TestManagedPackageExtractionAndCancellation(t *testing.T) {
 }
 
 func TestManagedPackageManifestSelectsPinnedPlatforms(t *testing.T) {
-	for _, id := range []ToolID{ToolPraimateCode, ToolGraphify, ToolREA, ToolScrapling} {
+	for _, id := range []ToolID{ToolPraimateCode, ToolGraphify, ToolREA, ToolScrapling, ToolGstack} {
 		m, err := readManagedManifest(id)
 		if err != nil {
 			t.Fatal(err)
@@ -80,6 +80,9 @@ func TestManagedPackageManifestSelectsPinnedPlatforms(t *testing.T) {
 		if m.Distribution.Tag == "latest" || m.Source.VendorCommit == "" || SupportedPackageVersion(id) == "" {
 			t.Fatalf("missing immutable pin for %s", id)
 		}
+	}
+	if !CanInstallLocalPackage(ToolGstack) {
+		t.Fatal("portable gstack package is missing for this host")
 	}
 	m, _ := readManagedManifest(ToolGraphify)
 	if _, err := selectManagedAsset(m, "praimate-graphify-plan9-mips"); err == nil {

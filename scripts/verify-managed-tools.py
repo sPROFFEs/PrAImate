@@ -9,9 +9,9 @@ import re
 import subprocess
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("tool", choices=("praimate-code", "graphify", "rea", "scrapling"))
+parser.add_argument("tool", choices=("praimate-code", "graphify", "rea", "scrapling", "gstack"))
 parser.add_argument("--assets", type=Path)
-parser.add_argument("--platform", default="linux-amd64")
+parser.add_argument("--platform")
 parser.add_argument("--require-ref", action="store_true")
 parser.add_argument("--release-tag", action="store_true")
 parser.add_argument("--published", action="store_true")
@@ -30,9 +30,10 @@ if args.require_ref:
 if args.release_tag:
     print(manifest["distribution"]["release_tag"])
 if args.assets:
-    pin = manifest["platforms"].get(args.platform)
+    platform = args.platform or ("any" if args.tool == "gstack" else "linux-amd64")
+    pin = manifest["platforms"].get(platform)
     if not pin:
-        raise SystemExit(f"No approved pin for {args.tool} on {args.platform}")
+        raise SystemExit(f"No approved pin for {args.tool} on {platform}")
     asset = args.assets / pin["name"]
     if not asset.is_file() or asset.stat().st_size != pin["size"]:
         raise SystemExit(f"Wrong size: {asset}")

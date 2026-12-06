@@ -11,6 +11,7 @@ OpenCode remain in PrAImate's application branches.
 | Graphify | `vendor/graphify/v0.9.127` | Graphify 0.9.127 |
 | REA | `vendor/rea/v7.0.0` | REA 7.0.0 source without optional Git submodules |
 | Scrapling | `vendor/scrapling/v0.5.2` | Scrapling 0.5.2 source |
+| gstack | `vendor/gstack/v1.109.0.0` | gstack 1.109.0.0 source |
 
 The bootstrap OpenCode and Graphify trees in this directory are retained for
 release and recovery builds while vendor refs are prepared for publication.
