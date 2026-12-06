@@ -42,7 +42,7 @@ func terminalCLIs() []terminalCLI {
 	return result
 }
 
-// prepareTerminal never spawns a process or writes project configuration.
+// prepareTerminal assembles a launch plan without changing project configuration.
 // PrAImate CLI gets a core chat snapshot; other CLIs retain their own sessions.
 func (s *Server) prepareTerminal(body []byte) (*terminalPlan, error) {
 	var request struct {
@@ -73,6 +73,9 @@ func (s *Server) prepareTerminal(body []byte) (*terminalPlan, error) {
 	command, err := core.ResolveInteractiveCLIBinary(cli)
 	if err != nil {
 		return nil, fmt.Errorf("%s executable not found; install it from Desktop → CLIs, then reopen Studio", cli)
+	}
+	if cli == "opencode" || cli == "praimate-code" {
+		args = core.OpenCodeInteractiveArgs(s.ctx, command, config.Workspace, args)
 	}
 	if cli == "praimate-cli" {
 		ctx := context.Background()

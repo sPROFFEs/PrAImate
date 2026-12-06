@@ -88,6 +88,11 @@ func runCode(args []string) int {
 		}
 	}
 
+	// Legacy interactive model flags still work with OpenCode 2.x. Native
+	// subcommands keep their arguments, including run --model and mini --model.
+	if len(args) > 0 && (args[0] == "--model" || args[0] == "-m" || strings.HasPrefix(args[0], "--model=")) {
+		args = core.OpenCodeInteractiveArgs(context.Background(), bin, "", args)
+	}
 	cmd := exec.Command(bin, args...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout

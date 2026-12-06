@@ -16,6 +16,7 @@ package main
 // arbitrary bytes survive JSON) and a one-shot "term:exit:<id>".
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
 	"os"
@@ -24,6 +25,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 
 	"github.com/aymanbagabas/go-pty"
 	"github.com/sPROFFEs/PrAImate/internal/core"
@@ -235,7 +237,14 @@ func (tm *termManager) startWithCleanup(name string, args []string, cwd string, 
 	if lpErr != nil {
 		return "", fmt.Errorf("%s unavailable — install it (CLIs tab) or click 'Re-scan PATH' if you just installed it in another terminal: %w", name, lpErr)
 	}
+	var process *syscall.SysProcAttr
 	if name == "opencode" || name == "praimate-code" {
+		args = core.OpenCodeInteractiveArgs(context.Background(), resolved, cwd, args)
+		var err error
+		resolved, process, err = core.OpenCodeInteractiveProcess(resolved, args)
+		if err != nil {
+			return "", err
+		}
 		// Some OpenCode builds open their log file before creating its parent
 		// directory. Prepare only the directory (PrAImate never writes logs)
 		// so a first launch from the GUI is as reliable as a second launch.
@@ -248,6 +257,7 @@ func (tm *termManager) startWithCleanup(name string, args []string, cwd string, 
 		return "", fmt.Errorf("open pty: %w", err)
 	}
 	c := p.Command(resolved, args...)
+	c.SysProcAttr = process
 	c.Dir = cwd
 	// Cmd.Env=nil inherits the parent, but assigning only our MCP/local-LLM
 	// overlay replaces the environment completely. That used to discard

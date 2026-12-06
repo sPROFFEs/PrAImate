@@ -17,7 +17,7 @@
   let installModal = null // { id, label, kind, status, lines, path, message }
   let unsub = () => {}
 
-  // managed helper tools (graphify, gstack, scrapegraph)
+  // managed helper tools (graphify, gstack)
   let tools = []
   let toolsError = ''
   let toolMethods = {}
@@ -32,7 +32,7 @@
   }
 
   async function finishInstall(kind, id) {
-    installModal = { ...installModal, status: 'refreshing', message: 'Refreshing PATH and checking the installed executable…' }
+    installModal = { ...installModal, status: 'refreshing', message: 'Checking the installation…' }
     appendInstallLine('✓ installer finished')
     appendInstallLine('→ refreshing PATH and re-detecting…')
     await api.refreshPATH()
@@ -43,9 +43,11 @@
         ...installModal,
         status: 'success',
         path: detected.binary || '',
-        message: ['rea', 'scrapling'].includes(id)
-          ? 'The MCP connection was verified. Select it for a chat or agent.'
-          : 'Installation complete. PATH was refreshed and the executable was detected.',
+        message: id === 'gstack'
+          ? 'gstack skills are ready. Reopen your CLI sessions to load them.'
+          : ['rea', 'scrapling'].includes(id)
+            ? 'The MCP connection was verified. Select it for a chat or agent.'
+            : 'Installation complete. PATH was refreshed and the executable was detected.',
       }
       appendInstallLine(`✓ detected${detected.binary ? ` at ${detected.binary}` : ''}${detected.version ? ` · ${detected.version}` : ''}`)
       return
@@ -282,7 +284,7 @@
       {#if installModal.path}<div class="detected-path mono">{installModal.path}</div>{/if}
       <pre class="install-log modal-log">{installModal.lines.join('\n') || 'Waiting for installer output…'}</pre>
       <div class="row" style="justify-content:flex-end; margin-top:14px">
-        {#if installModal.status === 'success' && installModal.id === 'rea'}
+        {#if installModal.status === 'success' && ['rea', 'scrapling'].includes(installModal.id)}
           <button class="btn primary" on:click={() => { installModal = null; activePage.set('mcp') }}>Open MCP</button>
         {/if}
         <button class="btn" on:click={() => (installModal = null)} disabled={installModal.status === 'running' || installModal.status === 'refreshing'}>
@@ -309,8 +311,16 @@
         </div>
         {#if c.supportedVersion}
           <div class="card-sub">Supported version {c.supportedVersion}{c.source ? ' · ' + c.source : ''}</div>
-          <button class="btn" disabled={installing !== ''} on:click={() => applyPackage(c, 'cli')}>Import package…</button>
-          {#if c.source}<button class="btn" disabled={installing !== ''} on:click={() => applyPackage(c, 'cli', true)}>Rollback</button>{/if}
+        {/if}
+        {#if c.canInstallFromFile || c.canRollback}
+          <details class="package-options">
+            <summary>Package options</summary>
+            {#if c.canInstallFromFile}
+              <p class="card-sub">Choose a matching PrAImate release asset you already downloaded. PrAImate verifies it before installation.</p>
+              <button class="btn" disabled={installing !== ''} on:click={() => applyPackage(c, 'cli')}>Install from file…</button>
+            {/if}
+            {#if c.canRollback}<button class="btn" disabled={installing !== ''} on:click={() => applyPackage(c, 'cli', true)}>Restore previous version</button>{/if}
+          </details>
         {/if}
       </div>
       <button class="btn" class:primary={!c.installed} on:click={() => showMethods(c)}>
@@ -360,10 +370,17 @@
           <div class="card-sub mono">{t.binary}{t.version ? ' · ' + t.version : ''}</div>
           {#if t.probeError}<div class="card-sub" role="status">{t.probeError}</div>{/if}
           {#if t.supportedVersion}<div class="card-sub">Supported version {t.supportedVersion}{t.source ? ' · ' + t.source : ''}{t.mcpState ? ' · MCP ' + t.mcpState.toLowerCase() : ''}</div>{/if}
-          {#if t.supportedVersion}
-            <button class="btn" disabled={installing !== ''} on:click={() => applyPackage(t, 'tool')}>Import package…</button>
-            {#if t.source}<button class="btn" disabled={installing !== ''} on:click={() => applyPackage(t, 'tool', true)}>Rollback</button>{/if}
+          {#if t.canInstallFromFile || t.canRollback}
+            <details class="package-options">
+              <summary>Package options</summary>
+              {#if t.canInstallFromFile}
+                <p class="card-sub">Choose a matching PrAImate release asset you already downloaded. PrAImate verifies it before installation.</p>
+                <button class="btn" disabled={installing !== ''} on:click={() => applyPackage(t, 'tool')}>Install from file…</button>
+              {/if}
+              {#if t.canRollback}<button class="btn" disabled={installing !== ''} on:click={() => applyPackage(t, 'tool', true)}>Restore previous version</button>{/if}
+            </details>
           {/if}
+          {#if t.id === 'gstack'}<div class="card-sub">Installs skills into detected hosts. Setup uses Bash and Bun to install gstack's dependencies.</div>{/if}
           {#if t.id === 'scrapling'}<div class="card-sub">Read and render pages. Configure the profile and private origins in MCP, then reopen active sessions.</div>{/if}
           {#if t.id === 'rea'}<div class="card-sub">Registers a local artifact analysis server in MCP. Reopen a managed session to use it with its MCP selection.</div>{/if}
           {#if t.id === 'graphify'}<div class="card-sub" style="font-size:11.5px; margin-top:2px">Knowledge-graph RAG engine for agents. Optional: extends the built-in RAG engine with semantic extraction and PDF/media support.</div>{/if}
@@ -397,6 +414,9 @@
 {/if}
 
 <style>
+  .package-options { margin-top: 6px; }
+  .package-options summary { cursor: pointer; color: var(--text-dim); font-size: 12px; }
+  .package-options .btn { margin: 4px 6px 0 0; }
   .install-log {
     margin: 6px 0 0;
     max-height: 280px;

@@ -169,6 +169,9 @@ func Methods(agent AgentID, action Action, current OS) []Method {
 // every Node-based agent (codex, opencode, gemini, deepseek), even
 // though the launcher is capable of installing pnpm itself.
 func methodAvailable(m Method, current OS) bool {
+	if m.ID == "package" {
+		return CanInstallLocalPackage(ToolID(m.ManagedPrefix))
+	}
 	if m.ID == "studio" && m.ManagedPrefix == string(ToolPraimateStudio) {
 		return true // native application installer, not an executable named "studio"
 	}
@@ -723,7 +726,7 @@ func RunWithOptions(ctx context.Context, m Method, opts RunOptions, stdout, stde
 	// Managed-prefix install: dispatch by installer kind. pnpm methods
 	// land under clade/agents/<name>/ with a project-local hoisted
 	// node-linker (openclaude). Tool methods land under clade/tools/<name>/
-	// with installer-specific handling (uv tool, git+setup, uv venv).
+	// with installer-specific handling.
 	// Bypasses buildCmd entirely.
 	if m.ManagedPrefix != "" {
 		switch m.ManagedPrefix {
@@ -731,10 +734,6 @@ func RunWithOptions(ctx context.Context, m Method, opts RunOptions, stdout, stde
 			return installREA(ctx, stdout, stderr)
 		case "graphify":
 			return installUvIntoManagedPrefix(ctx, m, extraEnv, stdout, stderr)
-		case "gstack":
-			return installGstackIntoManagedPrefix(ctx, m, extraEnv, stdout, stderr)
-		case "scrapegraph":
-			return installScrapeGraphIntoManagedVenv(ctx, m, extraEnv, stdout, stderr)
 		default:
 			return installIntoManagedPrefix(ctx, m, extraEnv, stdout, stderr)
 		}

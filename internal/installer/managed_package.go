@@ -103,8 +103,12 @@ func readManagedManifest(id ToolID) (managedManifest, error) {
 	if err != nil {
 		return manifest, err
 	}
+	versionPattern := reaStableVersion
+	if id == ToolGstack {
+		versionPattern = gstackVersionPattern
+	}
 	if manifest.ID != id || manifest.SchemaVersion != 1 || manifest.Revision < 1 ||
-		!reaStableVersion.MatchString(manifest.Version) || !reaStableVersion.MatchString(manifest.RuntimeVersion) ||
+		!versionPattern.MatchString(manifest.Version) || !versionPattern.MatchString(manifest.RuntimeVersion) ||
 		!vendorCommitID.MatchString(manifest.Source.VendorCommit) || manifest.Distribution.Repository != "sPROFFEs/PrAImate" || !packageComponent.MatchString(manifest.Distribution.Tag) {
 		return manifest, fmt.Errorf("invalid %s package manifest", id)
 	}
@@ -126,6 +130,31 @@ func SupportsManagedPackage(id ToolID) bool {
 func SupportedPackageVersion(id ToolID) string {
 	m, _ := readManagedManifest(id)
 	return m.RuntimeVersion
+}
+
+func CanInstallLocalPackage(id ToolID) bool {
+	m, err := readManagedManifest(id)
+	if err != nil {
+		return false
+	}
+	_, err = selectManagedAsset(m, "")
+	return err == nil
+}
+
+func CanRollbackManagedPackage(id ToolID) bool {
+	if !SupportsManagedPackage(id) {
+		return false
+	}
+	root, err := packageRoot(id)
+	if err != nil {
+		return false
+	}
+	state, err := readGeneration(root)
+	if err != nil || state.Previous == nil {
+		return false
+	}
+	_, err = checkedGenerationDir(root, *state.Previous)
+	return err == nil
 }
 
 func packageRoot(id ToolID) (string, error) {
@@ -181,6 +210,9 @@ func insideManagedPackage(id ToolID, filename string) bool {
 
 func selectManagedAsset(m managedManifest, requested string) (managedAsset, error) {
 	platform := runtime.GOOS + "-" + runtime.GOARCH
+	if m.ID == ToolGstack {
+		platform = "any"
+	}
 	if m.ID == ToolPraimateCode && hostNeedsBaselineBuild() {
 		platform += "-baseline"
 	}
@@ -204,6 +236,9 @@ func InstallManagedPackage(ctx context.Context, id ToolID, opts PackageOptions, 
 }
 
 func installManagedPackage(ctx context.Context, id ToolID, requested string, opts PackageOptions, output io.Writer) error {
+	if id == ToolGstack && opts.Offline {
+		return errors.New("gstack setup needs network access to install Bun dependencies")
+	}
 	m, err := readManagedManifest(id)
 	if err != nil {
 		return err
@@ -238,9 +273,9 @@ func installManagedPackage(ctx context.Context, id ToolID, requested string, opt
 	if err != nil {
 		return err
 	}
-	promoted := false
+	retain := false
 	defer func() {
-		if !promoted {
+		if !retain {
 			_ = os.RemoveAll(dir)
 		}
 	}()
@@ -273,6 +308,15 @@ func installManagedPackage(ctx context.Context, id ToolID, requested string, opt
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if id == ToolGstack {
+		// Upstream setup may have linked a host's skills before another host
+		// fails. Retain the verified source in that case, as those links use it.
+		retain = true
+		update := state.Current.Directory != "" || legacyManagedGstack(filepath.Dir(root))
+		if err := configureGstack(ctx, dir, update, output); err != nil {
+			return err
+		}
+	}
 
 	next := generationState{Current: installedGeneration{
 		Directory:        filepath.Base(dir),
@@ -284,7 +328,7 @@ func installManagedPackage(ctx context.Context, id ToolID, requested string, opt
 	if err := saveGeneration(root, next); err != nil {
 		return err
 	}
-	promoted = true
+	retain = true
 	fmt.Fprintf(output, "✓ %s %s installed from %s\n", m.Name, m.RuntimeVersion, source)
 	return nil
 }
@@ -309,9 +353,13 @@ func verifyArchiveIdentity(m managedManifest, a managedAsset, dir string) error 
 	if err := decoder.Decode(&identity); err != nil {
 		return fmt.Errorf("decode %s package manifest: %w", m.ID, err)
 	}
+	platform := runtime.GOOS + "-" + runtime.GOARCH
+	if m.ID == ToolGstack {
+		platform = "any"
+	}
 	if identity.SchemaVersion != m.SchemaVersion || identity.ID != m.ID || identity.Version != m.Version ||
 		identity.Revision != m.Revision || identity.VendorCommit != m.Source.VendorCommit ||
-		identity.Platform != runtime.GOOS+"-"+runtime.GOARCH || identity.Entry != a.Entry {
+		identity.Platform != platform || identity.Entry != a.Entry {
 		return fmt.Errorf("package manifest does not match the pinned %s generation", m.ID)
 	}
 	return nil
@@ -320,6 +368,12 @@ func verifyArchiveIdentity(m managedManifest, a managedAsset, dir string) error 
 func verifyManagedRuntime(ctx context.Context, m managedManifest, dir, entry string, output io.Writer) error {
 	var args []string
 	switch m.ID {
+	case ToolGstack:
+		version, err := os.ReadFile(filepath.Join(filepath.Dir(entry), "VERSION"))
+		if err != nil || strings.TrimSpace(string(version)) != m.RuntimeVersion {
+			return fmt.Errorf("gstack package does not contain version %s", m.RuntimeVersion)
+		}
+		return nil
 	case ToolREA:
 		args = []string{reaCLI(dir)}
 	case ToolScrapling:
@@ -386,6 +440,11 @@ func RollbackManagedPackage(ctx context.Context, id ToolID, verify func(context.
 	}
 	if verify != nil {
 		if err := verify(ctx, dir); err != nil {
+			return err
+		}
+	}
+	if id == ToolGstack {
+		if err := configureGstack(ctx, dir, true, io.Discard); err != nil {
 			return err
 		}
 	}

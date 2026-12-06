@@ -2,7 +2,7 @@
 # Resolve a deliberately selected upstream release and prepare local refs for review.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [ "$#" != 2 ] || ! [[ "$2" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+if [ "$#" != 2 ] || ! [[ "$2" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
   echo "Usage: $0 TOOL VERSION" >&2
   exit 2
 fi
@@ -13,6 +13,7 @@ case "$tool" in
   graphify) repo=https://github.com/Graphify-Labs/graphify; tag="v$version" ;;
   rea) repo=https://github.com/morluto/rea; tag="rea-agents-$version" ;;
   scrapling) repo=https://github.com/D4Vinci/Scrapling; tag="v$version" ;;
+  gstack) repo=https://github.com/garrytan/gstack; tag="v$version" ;;
   *) exit 2 ;;
 esac
 git fetch --depth=1 --no-tags "$repo" "refs/tags/$tag"

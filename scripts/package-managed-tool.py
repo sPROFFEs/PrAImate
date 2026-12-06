@@ -13,11 +13,13 @@ import shutil
 import tarfile
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("tool", choices=("praimate-code", "graphify", "rea", "scrapling"))
+parser.add_argument("tool", choices=("praimate-code", "graphify", "rea", "scrapling", "gstack"))
 parser.add_argument("stage", type=Path)
 parser.add_argument("output", type=Path)
-parser.add_argument("--platform", required=True, choices=("linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64", "windows-amd64", "windows-arm64", "linux-amd64-baseline", "darwin-amd64-baseline", "windows-amd64-baseline"))
+parser.add_argument("--platform", required=True, choices=("linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64", "windows-amd64", "windows-arm64", "linux-amd64-baseline", "darwin-amd64-baseline", "windows-amd64-baseline", "any"))
 args = parser.parse_args()
+if (args.tool == "gstack") != (args.platform == "any"):
+    parser.error("only the gstack source package uses --platform any")
 root = Path(__file__).resolve().parents[1]
 manifest = json.loads((root / "internal/installer/manifests" / f"{args.tool}.json").read_text())
 windows = args.platform.startswith("windows-")
@@ -43,6 +45,7 @@ if args.tool in {"praimate-code", "graphify"}:
     print(f"{digest}  {asset}")
     raise SystemExit(0)
 entry = {
+    "gstack": "gstack/setup",
     "rea": "node-runtime/node.exe" if windows else "node-runtime/bin/node",
     "scrapling": "python-runtime/python.exe" if windows else "python-runtime/bin/python3.12",
 }[args.tool]

@@ -14,6 +14,7 @@ publishing or reviewing it. The installer uses its compiled-in checksum.
 | Graphify | Graphify 0.9.127 | PyInstaller standalone | Linux amd64 package. |
 | REA | REA 7.0.0 | Node 24.22.1 included | Linux amd64 package. An existing npm installation remains usable. |
 | Scrapling | Scrapling 0.5.2 | Python 3.12.12, locked wheels and Chromium included | Linux amd64 package. Chromium still needs the host's Linux shared libraries. |
+| gstack | gstack 1.109.0.0 | Bash and Bun | Portable source package. Setup installs dependencies and registers skills for supported hosts. |
 
 The managed package manifests specify independent releases. Local import works
 before publication. The app release workflow continues to build and bundle
@@ -24,15 +25,19 @@ PrAImate Code keeps each default launch in a private runtime so its provider,
 TLS and MCP settings reach OpenCode 2.x. Existing OpenCode MCP configurations
 continue to expose their tools directly. OpenCode 2.x retry events and usage
 reports feed the existing PrAImate activity and usage views.
+Code and Studio launch an interactive terminal through `mini` when OpenCode
+2.x accepts the selected model only there. Sessions opened without a model
+use the full terminal interface. Headless chat and Workers keep using `run`.
 The x64 standalone assets use Bun 1.4's baseline instruction set. The
 `-baseline` filename remains available for existing installers.
 
 ## Install, repair and roll back
 
-On **CLI & Tools**, select **Install…** or **Update / reinstall…**. Select
-**Import package…** to use a verified local asset. PrAImate Code keeps its CLI
-entry. Existing Graphify and REA installations continue to resolve at their
-previous paths until an explicit managed package is installed.
+On **CLI & Tools**, select **Install…** or **Update / reinstall…** to download
+the package. If you already downloaded the matching release asset, select
+**Package options → Install from file…**. PrAImate checks the file against the
+same size and SHA-256 used for downloads. Existing Graphify and REA
+installations continue to resolve until a managed package is installed.
 
 With a PrAImate build that includes the managed package manifests:
 
@@ -62,8 +67,17 @@ generations and cache files use disk space.
 
 Graphify and REA also expose an explicit **upstream fallback** installation
 method for their fixed versions, where the corresponding runtime is available.
-Use `--upstream` to opt in on the command line. The packaged install path
-does not invoke npm, PyPI or a browser download.
+Use `--upstream` to opt in on the command line.
+
+## gstack skills
+
+Install from **CLI & Tools** or run `praimate --install-tool gstack`. The
+verified source comes from the `vendor/gstack` snapshot. Setup uses Bash and
+Bun to install dependencies and links skills into supported detected hosts.
+Reopen those sessions after installation. The setup path needs network
+access even when you use a local archive. Chromium is provisioned by gstack
+when a browser skill first needs it. Use PrAImate to update or restore the
+installed package.
 
 ## Scrapling MCP
 
@@ -99,8 +113,8 @@ and use the usual approval policy. On text-only PrAImate turns use
 
 Import the [Web Researcher sample](../samples/agents/web-researcher.yaml) from
 **Agents** if you want a ready-made persona for reviewing documentation.
-Its research workflow records URLs and uses bounded extracts. ScrapeGraphAI,
-Puppeteer and existing custom MCP settings are still available.
+Its research workflow records URLs and uses bounded extracts. Puppeteer and
+existing custom MCP settings are still available.
 
 ## Maintain a tool independently
 
@@ -120,7 +134,8 @@ python3 scripts/verify-managed-tools.py scrapling --require-ref
 Run `scripts/update-scrapling.sh VERSION` with the explicit upstream version to prepare a
 local vendor commit and a versioned ref. Review the diff and compatibility
 before updating the PrAImate manifest and dependency locks. Rebuild only the
-tool being updated. OpenCode and Graphify builders accept
+tool being updated. For gstack, use `scripts/update-vendor-tool.sh gstack VERSION`
+with the upstream four-part stable version. OpenCode and Graphify builders accept
 `PRAIMATE_REQUIRE_VENDOR=1` to enforce the vendor ref during validation. Their
 bootstrap trees remain available for recovery until the snapshots are published
 and the migrated builds are verified.
@@ -137,9 +152,9 @@ metadata.
 Publish the vendor refs before triggering the package builds.
 
 ```sh
-git push --atomic origin vendor/praimate-code vendor/graphify vendor/rea vendor/scrapling \
+git push --atomic origin vendor/praimate-code vendor/graphify vendor/rea vendor/scrapling vendor/gstack \
   refs/tags/vendor/praimate-code/v2.4.5 refs/tags/vendor/graphify/v0.9.127 \
-  refs/tags/vendor/rea/v7.0.0 refs/tags/vendor/scrapling/v0.5.2
+  refs/tags/vendor/rea/v7.0.0 refs/tags/vendor/scrapling/v0.5.2 refs/tags/vendor/gstack/v1.109.0.0
 ```
 
 Verify the files generated under `dist/managed-tools` before a manual upload:
@@ -150,10 +165,11 @@ python3 scripts/verify-managed-tools.py scrapling --require-ref --assets dist/ma
 python3 scripts/verify-managed-tools.py graphify --require-ref --assets dist/managed-tools
 python3 scripts/verify-managed-tools.py praimate-code --require-ref --assets dist/managed-tools
 python3 scripts/verify-managed-tools.py praimate-code --assets dist/managed-tools --platform linux-amd64-baseline
+python3 scripts/verify-managed-tools.py gstack --require-ref --assets dist/managed-tools
 ```
 
-GitHub is the normal distribution host. An already available verified package
-or verified cache installs with the network disconnected. Rebuilding still
+GitHub is the normal distribution host. The runnable packages already on disk
+or in the verified cache can install with the network disconnected. Rebuilding
 needs the locked Bun or Python dependencies, Node distribution, npm artifact
 and Chromium build inputs as applicable. REA capabilities that call optional
 external analyzers still need those tools locally. Scrapling needs network

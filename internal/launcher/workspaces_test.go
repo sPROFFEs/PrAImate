@@ -58,8 +58,8 @@ func TestSeedSamples_SeedsIntoTemplatesDir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read code-review imports: %v", err)
 	}
-	if !containsString(imports, "_common/scrapegraph") {
-		t.Errorf("code-review imports = %v, want _common/scrapegraph example bundle active", imports)
+	if len(imports) != 0 {
+		t.Errorf("code-review imports = %v, want no external bundle dependency", imports)
 	}
 
 	bundles, err := DiscoverBundles(root)
@@ -71,11 +71,8 @@ func TestSeedSamples_SeedsIntoTemplatesDir(t *testing.T) {
 		bundleNames = append(bundleNames, b.Name)
 	}
 	sort.Strings(bundleNames)
-	if want := []string{"gstack", "scrapegraph"}; !equalStrings(bundleNames, want) {
+	if want := []string{"gstack"}; !equalStrings(bundleNames, want) {
 		t.Errorf("bundles = %v, want %v", bundleNames, want)
-	}
-	if _, err := os.Stat(filepath.Join(root, TemplatesDir, "_common", "scrapegraph", "tools", "scrapegraph_search.sh")); err != nil {
-		t.Errorf("scrapegraph bundle tool missing: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(root, TemplatesDir, "_common", "workpath")); !os.IsNotExist(err) {
 		t.Errorf("_common should not be seeded as a template workpath, stat err=%v", err)

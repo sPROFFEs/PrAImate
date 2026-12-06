@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "id": "gstack",
+  "name": "gstack",
+  "version": "1.109.0.0",
+  "runtime_version": "1.109.0.0",
+  "package_revision": 1,
+  "source": {
+    "upstream": "https://github.com/garrytan/gstack",
+    "upstream_commit": "5a0f2a3f69db9f9da6bdc092d9631d7f2afbcd1b",
+    "vendor_branch": "vendor/gstack",
+    "vendor_tag": "vendor/gstack/v1.109.0.0",
+    "vendor_commit": "8f5f4993c233dc621e21e5aea7812626c3f3c794"
+  },
+  "license": "MIT",
+  "distribution": {
+    "repository": "sPROFFEs/PrAImate",
+    "release_tag": "tool-gstack-v1.109.0.0-r1"
+  },
+  "platforms": {
+    "any": {
+      "name": "praimate-gstack-1.109.0.0-any.tar.gz",
+      "size": 32621694,
+      "sha256": "d55c66b6c31890370748a7888d9292c7612cda34d2f24d323ffa9729385f7a9b",
+      "format": "tar.gz",
+      "entry": "gstack/setup"
+    }
+  }
+}

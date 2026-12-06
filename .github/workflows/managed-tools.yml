@@ -11,6 +11,7 @@ on:
           - graphify
           - rea
           - scrapling
+          - gstack
         required: true
       version:
         description: Explicit source version from the checked-in manifest
@@ -92,7 +93,7 @@ jobs:
           sha256sum praimate-* > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: managed-${{ inputs.tool }}-linux-amd64
+          name: managed-${{ inputs.tool }}-${{ inputs.tool == 'gstack' && 'any' || 'linux-amd64' }}
           path: dist/managed-tools/
           if-no-files-found: error
 
@@ -115,7 +116,7 @@ jobs:
         with:
           run-id: ${{ inputs.artifact_run }}
           github-token: ${{ github.token }}
-          name: managed-${{ inputs.tool }}-linux-amd64
+          name: managed-${{ inputs.tool }}-${{ inputs.tool == 'gstack' && 'any' || 'linux-amd64' }}
           path: candidate
       - name: Publish only independently pinned artifacts
         run: |
@@ -124,6 +125,7 @@ jobs:
           [[ "$tag" == tool-"$TOOL"-v"$TOOL_VERSION"-r* ]]
           platforms=(linux-amd64)
           if [[ "$TOOL" == praimate-code ]]; then platforms+=(linux-amd64-baseline); fi
+          if [[ "$TOOL" == gstack ]]; then platforms=(any); fi
           assets=()
           for platform in "${platforms[@]}"; do
             checksum="$(python3 scripts/verify-managed-tools.py "$TOOL" --assets candidate --platform "$platform")"
@@ -136,7 +138,7 @@ jobs:
             exit 1
           fi
           gh release create "$tag" --draft --prerelease --latest=false --target "$GITHUB_SHA" \
-            --title "PrAImate managed $TOOL $TOOL_VERSION" --notes "Verified Linux amd64 managed tool package."
+            --title "PrAImate managed $TOOL $TOOL_VERSION" --notes "Verified managed tool package."
           shopt -s nullglob
           notices=(candidate/PRAIMATE-*)
           gh release upload "$tag" "${assets[@]}" tools-manifest.json SHA256SUMS "${notices[@]}"

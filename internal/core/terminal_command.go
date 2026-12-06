@@ -1,9 +1,12 @@
 package core
 
 import (
+	"context"
 	"fmt"
 	"os/exec"
+	"regexp"
 	"strings"
+	"time"
 )
 
 // InteractiveCLICommand is shared by Desktop and Studio's native terminals.
@@ -32,6 +35,60 @@ func InteractiveCLICommand(cli, model string) (string, []string, error) {
 		binary = "agy"
 	}
 	return binary, args, nil
+}
+
+var openCodeMiniCommand = regexp.MustCompile(`(?m)^[ \t]+mini[ \t]+\S`)
+
+// OpenCode 2.x accepts --model in run and mini. Its full TUI entry point
+// removed that flag. Inspect the resolved executable, which may be an older
+// bundled PrAImate Code or a user-managed OpenCode, before launching it.
+func OpenCodeInteractiveArgs(ctx context.Context, binary, cwd string, args []string) []string {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	command, process, err := OpenCodeInteractiveProcess(binary, []string{"--help"})
+	if err != nil {
+		return args
+	}
+	cmd := exec.CommandContext(ctx, command, "--help")
+	cmd.SysProcAttr = process
+	cmd.WaitDelay = 500 * time.Millisecond
+	hideConsole(cmd)
+	cmd.Dir = cwd
+	help, err := cmd.Output()
+	if err != nil || !openCodeMiniCommand.Match(help) {
+		return args
+	}
+	var modelFlag, standaloneFlag bool
+	for _, line := range strings.Split(string(help), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		switch strings.TrimSuffix(fields[0], ",") {
+		case "--model":
+			modelFlag = true
+		case "--standalone":
+			standaloneFlag = true
+		}
+	}
+	var prefix []string
+	var selectedModel bool
+	for _, arg := range args {
+		option, _, _ := strings.Cut(arg, "=")
+		switch option {
+		case "--model", "-m":
+			selectedModel = true
+		case "--standalone", "--server":
+			standaloneFlag = false
+		}
+	}
+	if selectedModel && !modelFlag {
+		prefix = append(prefix, "mini")
+	}
+	if standaloneFlag {
+		prefix = append(prefix, "--standalone")
+	}
+	return append(prefix, args...)
 }
 
 // ResolveInteractiveCLIBinary locates the same executable as the production
