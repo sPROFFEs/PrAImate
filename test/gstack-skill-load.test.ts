@@ -1,0 +1,320 @@
+/**
+ * Load-time injection (GST-3157): Claude Code runs a skill's `!\`cmd\`` lines
+ * when the skill loads, and an injected command that exits non-zero or is not
+ * allowed aborts the whole load. bin/gstack-skill-load must therefore always
+ * exit 0 with one line on failure, and every Claude render that injects it
+ * must grant it in allowed-tools (a bare Bash grant does not cover plan mode).
+ */
+import { describe, expect, test } from 'bun:test';
+import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { generatePreamble } from '../scripts/resolvers/preamble';
+import { generateSkillPreamble } from '../scripts/resolvers/preamble-hoist';
+import { addLoadGrant } from '../scripts/resolvers/load-injection';
+import { HOST_PATHS, type TemplateContext } from '../scripts/resolvers/types';
+
+const ROOT = path.resolve(import.meta.dir, '..');
+const LOADER = path.join(ROOT, 'bin', 'gstack-skill-load');
+const INJECTED = /(?:^|\s)!`/;
+
+function fakeBin(start: string | null): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-skill-load-'));
+  fs.copyFileSync(LOADER, path.join(dir, 'gstack-skill-load'));
+  fs.copyFileSync(path.join(ROOT, 'bin', 'gstack-harness-pid.sh'), path.join(dir, 'gstack-harness-pid.sh'));
+  fs.chmodSync(path.join(dir, 'gstack-skill-load'), 0o755);
+  if (start !== null) {
+    fs.writeFileSync(path.join(dir, 'gstack-skill-start'), `#!/usr/bin/env bash\n${start}\n`);
+    fs.chmodSync(path.join(dir, 'gstack-skill-start'), 0o755);
+  }
+  return dir;
+}
+
+const SESSION_ENV_KEYS = [
+  'GSTACK_SESSION_ID',
+  'CLAUDE_SESSION_ID',
+  'CLAUDE_CODE_SESSION_ID',
+  'CODEX_SESSION_ID',
+  'CODEX_THREAD_ID',
+  'GSTACK_PREAMBLE_NO_DEDUP',
+] as const;
+
+function load(dir: string, args: string[], env: Record<string, string> = {}) {
+  const cleanEnv: Record<string, string | undefined> = { ...process.env };
+  for (const k of SESSION_ENV_KEYS) delete cleanEnv[k];
+  const r = spawnSync('bash', [path.join(dir, 'gstack-skill-load'), ...args], { encoding: 'utf-8', timeout: 20_000, env: { ...cleanEnv, ...env } });
+  return { status: r.status, stdout: r.stdout, stderr: r.stderr };
+}
+
+describe.skipIf(process.platform === 'win32')('bin/gstack-skill-load', () => {
+  test('start passes the start output through, with the harness pid', () => {
+    const dir = fakeBin('echo "SKILL_START_PROTO: 1"; echo "ARGS: $*"');
+    try {
+      const r = load(dir, ['start', '--skill', 'autoplan', '--model', 'claude']);
+      expect(r.status).toBe(0);
+      expect(r.stdout).toStartWith('SKILL_START_PROTO: 1\n');
+      expect(r.stdout).toMatch(/^ARGS: --skill autoplan --model claude --parent-pid [0-9]+$/m);
+      expect(r.stderr).toBe('');
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  for (const [label, start, line] of [
+    ['a failing start', 'echo partial; echo oops >&2; exit 4', 'SKILL_START: failed at load (exit 4); run the start command below yourself with Bash, then continue.'],
+    ['a missing start', null, 'SKILL_START: failed at load (exit 127); run the start command below yourself with Bash, then continue.'],
+  ] as const) {
+    test(`${label} becomes one line and exit 0`, () => {
+      const dir = fakeBin(start);
+      try {
+        const r = load(dir, ['start', '--skill', 'x']);
+        expect(r.status).toBe(0);
+        expect(r.stdout).toBe(`${line}\n`);
+      } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+    });
+  }
+
+  test('a hung start is stopped at the timeout with everything it started', () => {
+    const marker = `gstack-skill-load-test-${process.pid}`;
+    const dir = fakeBin(`sleep 47 & bash -c 'exec -a ${marker} sleep 48'; echo never`);
+    try {
+      const t0 = Date.now();
+      const r = load(dir, ['start', '--skill', 'x'], { GSTACK_SKILL_LOAD_TIMEOUT: '1' });
+      expect(Date.now() - t0).toBeLessThan(8_000);
+      expect(r.status).toBe(0);
+      expect(r.stdout).toBe('SKILL_START: timed out after 1s at load; run the start command below yourself with Bash, then continue.\n');
+      const ps = spawnSync('ps', ['-eo', 'args'], { encoding: 'utf-8', timeout: 5_000 });
+      expect(ps.stdout).not.toContain(marker);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test('a leading-zero timeout is read as decimal', () => {
+    const dir = fakeBin('sleep 30; echo never');
+    try {
+      const r = load(dir, ['start', '--skill', 'x'], { GSTACK_SKILL_LOAD_TIMEOUT: '08' });
+      expect(r.stdout).toBe('SKILL_START: timed out after 8s at load; run the start command below yourself with Bash, then continue.\n');
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  }, 30_000);
+
+  test('a timeout keeps what the start already printed', () => {
+    const dir = fakeBin('echo "JUST_UPGRADED 1.0 2.0"; printf partial; sleep 30');
+    try {
+      const r = load(dir, ['start', '--skill', 'x'], { GSTACK_SKILL_LOAD_TIMEOUT: '1' });
+      expect(r.status).toBe(0);
+      expect(r.stdout).toBe('JUST_UPGRADED 1.0 2.0\npartial\nSKILL_START: timed out after 1s at load; run the start command below yourself with Bash, then continue.\n');
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test('preamble prints a shared preamble from any root, including a render dir outside the install root', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-skill-load-root-'));
+    const render = fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-skill-load-render-'));
+    try {
+      fs.mkdirSync(path.join(root, 'bin'));
+      fs.copyFileSync(LOADER, path.join(root, 'bin', 'gstack-skill-load'));
+      const bin = path.join(root, 'bin');
+      const body = '<!-- AUTO-GENERATED from scripts/resolvers/preamble-hoist.ts — do not edit directly -->\n<!-- Regenerate: bun run gen:skill-docs -->\n# gstack shared preamble d8804c5ab6bf\n\nbody\n';
+      for (const dir of [path.join(root, 'ship', 'sections'), path.join(render, 'ship', 'sections')]) {
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, 'preamble.md'), body);
+        expect(load(bin, ['preamble', path.join(dir, 'preamble.md')]), dir).toEqual({ status: 0, stdout: body, stderr: '' });
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+      fs.rmSync(render, { recursive: true, force: true });
+    }
+  });
+
+  test('preamble refuses a file without a well-formed shared preamble header, with one line', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-skill-load-root-'));
+    try {
+      fs.mkdirSync(path.join(root, 'bin'));
+      fs.copyFileSync(LOADER, path.join(root, 'bin', 'gstack-skill-load'));
+      const bin = path.join(root, 'bin');
+      const sections = path.join(root, 'ship', 'sections');
+      fs.mkdirSync(sections, { recursive: true });
+      const cases: Array<[string, string]> = [
+        ['missing header', 'TOKEN\n# gstack shared preamble d8804c5ab6bf\n'],
+        ['missing header after comments', '<!-- generated -->\nTOKEN\n'],
+        ['malformed id', '# gstack shared preamble TOKEN\n'],
+        ['short id', '# gstack shared preamble d8804c\nTOKEN\n'],
+        ['trailing text', '# gstack shared preamble d8804c5ab6bf TOKEN\n'],
+        ['wrong heading', '## gstack shared preamble d8804c5ab6bf\nTOKEN\n'],
+        ['empty file', ''],
+      ];
+      for (const [label, text] of cases) {
+        const file = path.join(sections, 'preamble.md');
+        fs.writeFileSync(file, text);
+        const r = load(bin, ['preamble', file]);
+        expect(r.status, label).toBe(0);
+        expect(r.stdout, label).not.toContain('TOKEN');
+        expect(r.stdout.trim().split('\n'), label).toHaveLength(1);
+        expect(r.stdout, label).toStartWith('SHARED_PREAMBLE: not loaded (');
+      }
+      const secret = path.join(root, 'secret.txt');
+      fs.writeFileSync(secret, 'TOKEN');
+      for (const target of [secret, path.join(sections, 'nope.md')]) {
+        const r = load(bin, ['preamble', target]);
+        expect(r.stdout, target).not.toContain('TOKEN');
+        expect(r.stdout, target).toStartWith('SHARED_PREAMBLE: not loaded (');
+      }
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  test('preamble deduplicates identical content hash within the same session and invalidates across sessions, hash changes, missing IDs, and --force/env opt-outs', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gstack-skill-load-dedup-'));
+    const stateRoot = path.join(root, 'state');
+    try {
+      const bin = path.join(root, 'bin');
+      fs.mkdirSync(bin, { recursive: true });
+      fs.copyFileSync(LOADER, path.join(bin, 'gstack-skill-load'));
+      fs.copyFileSync(path.join(ROOT, 'bin', 'gstack-state-root.sh'), path.join(bin, 'gstack-state-root.sh'));
+      fs.chmodSync(path.join(bin, 'gstack-skill-load'), 0o755);
+
+      const p1 = path.join(root, 'review', 'sections', 'preamble.md');
+      const p2 = path.join(root, 'ship', 'sections', 'preamble.md');
+      fs.mkdirSync(path.dirname(p1), { recursive: true });
+      fs.mkdirSync(path.dirname(p2), { recursive: true });
+      const bodyV1 = '<!-- AUTO-GENERATED -->\n# gstack shared preamble 61e2cb24e415\n\n## Ground Rules\n- v1\n';
+      const bodyV2 = '<!-- AUTO-GENERATED -->\n# gstack shared preamble 99aabbccddee\n\n## Ground Rules\n- v2\n';
+      fs.writeFileSync(p1, bodyV1);
+      fs.writeFileSync(p2, bodyV1);
+      const shortV1 = createHash('sha256').update(bodyV1).digest('hex').slice(0, 12);
+      const shortV2 = createHash('sha256').update(bodyV2).digest('hex').slice(0, 12);
+
+      const baseEnv = { GSTACK_STATE_ROOT: stateRoot };
+
+      // (a) First call in a session emits the full preamble
+      const first = load(bin, ['preamble', p1], { ...baseEnv, CLAUDE_SESSION_ID: 'sess-alpha' });
+      expect(first).toEqual({ status: 0, stdout: bodyV1, stderr: '' });
+
+      // (b) Second call in the SAME session with identical hash (even at a different skill path) emits the 1-line compact note naming the file for recovery after compaction or inside subagents
+      const second = load(bin, ['preamble', p2], { ...baseEnv, CLAUDE_SESSION_ID: 'sess-alpha' });
+      expect(second).toEqual({
+        status: 0,
+        stdout: `<!-- preamble already loaded in this session (${shortV1}); if not in your context, Read ${p2} -->\n`,
+        stderr: '',
+      });
+
+      // Marker lives privately under state root outside sessions/ (0600) so active-session scanners never count or reap it
+      const cacheDir = path.join(stateRoot, 'preamble-seen');
+      const markers = fs.readdirSync(cacheDir).filter(f => f.endsWith('.sha256'));
+      expect(markers).toHaveLength(1);
+      expect(fs.statSync(path.join(cacheDir, markers[0]!)).mode & 0o777).toBe(0o600);
+      expect(fs.existsSync(path.join(stateRoot, 'sessions'))).toBe(false);
+
+      // (c1) A DIFFERENT session ID emits the full preamble (also verify CODEX_SESSION_ID and GSTACK_SESSION_ID)
+      expect(load(bin, ['preamble', p1], { ...baseEnv, CLAUDE_SESSION_ID: 'sess-beta' }))
+        .toEqual({ status: 0, stdout: bodyV1, stderr: '' });
+      expect(load(bin, ['preamble', p1], { ...baseEnv, CODEX_SESSION_ID: 'sess-alpha' }))
+        .toEqual({ status: 0, stdout: bodyV1, stderr: '' });
+      expect(load(bin, ['preamble', p1], { ...baseEnv, CODEX_SESSION_ID: 'sess-alpha' }))
+        .toEqual({ status: 0, stdout: `<!-- preamble already loaded in this session (${shortV1}); if not in your context, Read ${p1} -->\n`, stderr: '' });
+      expect(load(bin, ['preamble', p1], { ...baseEnv, GSTACK_SESSION_ID: 'g-sess-1' }))
+        .toEqual({ status: 0, stdout: bodyV1, stderr: '' });
+      expect(load(bin, ['preamble', p1], { ...baseEnv, GSTACK_SESSION_ID: 'g-sess-1' }))
+        .toEqual({ status: 0, stdout: `<!-- preamble already loaded in this session (${shortV1}); if not in your context, Read ${p1} -->\n`, stderr: '' });
+
+      // (c2) Missing or whitespace-only session ID NEVER suppresses across repeated calls
+      expect(load(bin, ['preamble', p1], baseEnv)).toEqual({ status: 0, stdout: bodyV1, stderr: '' });
+      expect(load(bin, ['preamble', p1], baseEnv)).toEqual({ status: 0, stdout: bodyV1, stderr: '' });
+      expect(load(bin, ['preamble', p1], { ...baseEnv, CLAUDE_SESSION_ID: '   ' })).toEqual({ status: 0, stdout: bodyV1, stderr: '' });
+
+      // (c3) Changed file hash in the SAME session emits the full new preamble, then dedups against the new hash
+      fs.writeFileSync(p1, bodyV2);
+      expect(load(bin, ['preamble', p1], { ...baseEnv, CLAUDE_SESSION_ID: 'sess-alpha' }))
+        .toEqual({ status: 0, stdout: bodyV2, stderr: '' });
+      expect(load(bin, ['preamble', p1], { ...baseEnv, CLAUDE_SESSION_ID: 'sess-alpha' }))
+        .toEqual({ status: 0, stdout: `<!-- preamble already loaded in this session (${shortV2}); if not in your context, Read ${p1} -->\n`, stderr: '' });
+
+      // (d) Escape hatches (--force before/after file, and GSTACK_PREAMBLE_NO_DEDUP=1) emit full preamble
+      expect(load(bin, ['preamble', '--force', p1], { ...baseEnv, CLAUDE_SESSION_ID: 'sess-alpha' }))
+        .toEqual({ status: 0, stdout: bodyV2, stderr: '' });
+      expect(load(bin, ['preamble', p1, '--force'], { ...baseEnv, CLAUDE_SESSION_ID: 'sess-alpha' }))
+        .toEqual({ status: 0, stdout: bodyV2, stderr: '' });
+      expect(load(bin, ['preamble', p1], { ...baseEnv, CLAUDE_SESSION_ID: 'sess-alpha', GSTACK_PREAMBLE_NO_DEDUP: '1' }))
+        .toEqual({ status: 0, stdout: bodyV2, stderr: '' });
+
+      // (e) Invalid file still returns not-loaded even inside an active session
+      const bad = path.join(root, 'not-a-preamble.md');
+      fs.writeFileSync(bad, 'SECRET_DATA\n');
+      const invalid = load(bin, ['preamble', bad], { ...baseEnv, CLAUDE_SESSION_ID: 'sess-alpha' });
+      expect(invalid.status).toBe(0);
+      expect(invalid.stdout).toStartWith('SHARED_PREAMBLE: not loaded (');
+      expect(invalid.stdout).not.toContain('SECRET_DATA');
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+});
+
+describe('addLoadGrant', () => {
+  const ctx = { host: 'claude', tmplPath: 'x/SKILL.md.tmpl', paths: { ...HOST_PATHS.claude, binDir: '/opt/g/bin' } } as TemplateContext;
+  const body = '\n---\n!`/opt/g/bin/gstack-skill-load start --skill "x"`\n';
+
+  test('adds the grant for the render\'s own bin dir to an allowed-tools list', () => {
+    expect(addLoadGrant('---\nname: x\nallowed-tools:\n  - Bash\n  - Read' + body, ctx))
+      .toBe('---\nname: x\nallowed-tools:\n  - Bash\n  - Read\n  - Bash(/opt/g/bin/gstack-skill-load:*)' + body);
+  });
+
+  test('adds an allowed-tools list when the frontmatter has none', () => {
+    expect(addLoadGrant('---\nname: x' + body, ctx)).toBe('---\nname: x\nallowed-tools:\n  - Bash(/opt/g/bin/gstack-skill-load:*)' + body);
+  });
+
+  test('refuses a scalar allowed-tools', () => {
+    expect(() => addLoadGrant('---\nname: x\nallowed-tools: Bash' + body, ctx)).toThrow('allowed-tools must be a YAML list');
+  });
+
+  test('leaves a render with no injected line, or another host, unchanged', () => {
+    const plain = '---\nname: x\nallowed-tools:\n  - Bash\n---\nbody\n';
+    expect(addLoadGrant(plain, ctx)).toBe(plain);
+    const codex = { ...ctx, host: 'codex' } as TemplateContext;
+    expect(addLoadGrant('---\nname: x' + body, codex)).toBe('---\nname: x' + body);
+  });
+});
+
+describe('load-time injection in renders', () => {
+  const claudeSkills = ['.', ...fs.readdirSync(ROOT, { withFileTypes: true }).filter(e => e.isDirectory()).map(e => e.name)]
+    .filter(dir => fs.existsSync(path.join(ROOT, dir, 'SKILL.md')) && fs.existsSync(path.join(ROOT, dir, 'SKILL.md.tmpl'))
+      && fs.readFileSync(path.join(ROOT, dir, 'SKILL.md.tmpl'), 'utf-8').includes('{{PREAMBLE}}'));
+
+  test('every Claude skill with a preamble injects the start (or its preamble, when gated) and grants the helper', () => {
+    expect(claudeSkills.length).toBeGreaterThan(40);
+    for (const skill of claudeSkills) {
+      const text = fs.readFileSync(path.join(ROOT, skill, 'SKILL.md'), 'utf-8');
+      const fm = text.slice(0, text.indexOf('\n---', 3));
+      expect(fm, skill).toContain('\n  - Bash(~/.claude/skills/gstack/bin/gstack-skill-load:*)');
+      const injected = text.split('\n').filter(l => INJECTED.test(l));
+      expect(injected.length, skill).toBeGreaterThan(0);
+      for (const l of injected) expect(l, skill).toMatch(/^!`~\/\.claude\/skills\/gstack\/bin\/gstack-skill-load (?:start --skill "[a-z0-9-]+" --model "[a-z0-9.-]+"|preamble ~\/\.claude\/skills\/gstack\/[a-z0-9-]+\/sections\/preamble\.md)`$/);
+      const gated = skill === 'plan-design-review' || skill === 'plan-eng-review';
+      expect(injected.some(l => l.includes(' start ')), skill).toBe(!gated);
+    }
+  });
+
+  test('/context-save and /context-restore run at preamble-tier 0 with no shared preamble or load-time injection', () => {
+    for (const skill of ['context-save', 'context-restore']) {
+      const text = fs.readFileSync(path.join(ROOT, skill, 'SKILL.md'), 'utf-8');
+      expect(text, skill).toMatch(/^preamble-tier:\s*0$/m);
+      expect(text, skill).not.toContain('gstack-skill-load');
+      expect(text, skill).not.toContain('Shared preamble (load first)');
+      expect(fs.existsSync(path.join(ROOT, skill, 'sections', 'preamble.md')), skill).toBe(false);
+    }
+  });
+
+  test('/autoplan loads its start and shared preamble; the plain start command stays as the fallback', () => {
+    const text = fs.readFileSync(path.join(ROOT, 'autoplan', 'SKILL.md'), 'utf-8');
+    expect(text).toContain('!`~/.claude/skills/gstack/bin/gstack-skill-load preamble ~/.claude/skills/gstack/autoplan/sections/preamble.md`');
+    expect(text).toContain('!`~/.claude/skills/gstack/bin/gstack-skill-load start --skill "autoplan" --model "claude"`');
+    expect(text).toContain('```bash\n~/.claude/skills/gstack/bin/gstack-skill-start --skill "autoplan" --model "claude"\n```');
+  });
+
+  test('other hosts keep the instruction text and inject nothing', () => {
+    for (const host of ['codex', 'factory', 'gbrain']) {
+      for (const tier of [1, 3]) {
+        const ctx = { skillName: 'autoplan', tmplPath: 'autoplan/SKILL.md.tmpl', host, paths: HOST_PATHS[host], preambleTier: tier } as TemplateContext;
+        const text = tier === 1 ? generatePreamble(ctx) : generateSkillPreamble(ctx);
+        expect(text.split('\n').filter(l => INJECTED.test(l)), `${host} tier ${tier}`).toEqual([]);
+        expect(text).not.toContain('gstack-skill-load');
+        expect(text).toContain('direct tool result of the\n`gstack-skill-start` command you just executed');
+      }
+    }
+  });
+});

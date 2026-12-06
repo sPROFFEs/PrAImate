@@ -1,0 +1,1331 @@
+/**
+ * skill-contract — the skill contract checker (GST-1088, lane A).
+ *
+ * A targeted skill declares the outputs that must exist before it is done, in
+ * its SKILL.md frontmatter (schema frozen in plan-v2):
+ *
+ *   contract: { version: 1, items: [ { id, kind, ... } ] }
+ *
+ * checkContract() is a pure function of a Claude Code transcript or a Codex
+ * rollout (the JSONL a hook payload's transcript_path names; parseTranscript
+ * tells them apart by content, lib/codex-rollout.ts reads the rollout): the
+ * model never self-records. Waivers
+ * are read the same way, from the `gstack-skill-contract waive` Bash calls in
+ * that transcript, and count as misses for follow. The Stop hook
+ * (hosts/claude/hooks/skill-contract-stop-hook.ts) and `gstack-skill-contract`
+ * (check, report, waive) are its two callers; evals can reuse `check`.
+ * Records live under $GSTACK_STATE_ROOT/skill-contracts/<session id>.json,
+ * written atomically. Docs: docs/skill-routing-and-contracts.md.
+ */
+import * as fs from 'fs';
+import * as path from 'path';
+import { isCodexRollout, parseCodexRollout } from './codex-rollout';
+import { atomicWriteSync } from './fs-atomic';
+import { envOutsideVoiceDisabled, readStoredCodexReviews } from './outside-consent';
+import { installedSkillsDir, readFrontmatter, scanInstalledSkills } from './skill-route';
+import { resolveStateRoot } from './state-root';
+
+export const TRANSCRIPT_MAX_BYTES = 32 * 1024 * 1024;
+export const ITEM_KINDS = ['report_labels', 'selected_specialists_dispatched', 'agent_dispatch', 'outside_voice'] as const;
+export type ItemKind = typeof ITEM_KINDS[number];
+/** Kinds a contract may still list from an older gstack: each such item is skipped with a warning, not checked. */
+const REMOVED_KINDS = ['check_after_last_edit'];
+const ITEM_ID = /^[a-z0-9][a-z0-9_.-]{0,63}$/;
+const MAX_ITEMS = 20;
+
+/** Stable exit codes of gstack-skill-contract; each has an anchor in docs/skill-routing-and-contracts.md. */
+export const EXIT = { MET: 0, UNMET: 1, USAGE: 2, STATE_ERROR: 3, UNKNOWN_SHAPE: 4, NO_CONTRACT: 5, NOT_LOADED: 6 } as const;
+export const STATE_ERROR_DOC = 'docs/skill-routing-and-contracts.md#state-error';
+
+export interface ContractItem {
+  id: string;
+  kind: ItemKind;
+  heading?: string;
+  labels?: string[];
+  match?: string;
+  /** agent_dispatch on Codex: the task name that stands in for match when Codex encrypted the spawn message. */
+  task_name?: string;
+  marker?: string;
+  empty_marker?: string;
+  /** outside_voice: the review pass whose status line gstack-outside-voice must print (pass=<pass>). */
+  pass?: string;
+  /** selected_specialists_dispatched: when a Bash result prints marker with N over over, names are required too, listed on the line or not. */
+  large_diff?: { marker: string; over: number; names: string[] };
+  /** report_labels: when true, emitting any CRITICAL finding requires a non-error gstack-review-precision gate Bash run. */
+  precision_gate?: boolean;
+  fix?: string;
+  summary?: string;
+}
+/** skipped: one warning per item whose kind was removed from gstack; the item is not checked. */
+export interface Contract { version: 1; items: ContractItem[]; skipped?: string[] }
+
+export class StateError extends Error {
+  constructor(readonly file: string, readonly why: string) { super(`${file}: ${why}`); }
+}
+export class UnknownShape extends Error {}
+
+export function skippedLine(file: string, why: string): string {
+  return `gstack-skill-contract: SKILL_CONTRACT_SKIPPED ${file}: ${why}`;
+}
+
+export function stateErrorLine(file: string, why: string): string {
+  return `gstack-skill-contract: SKILL_CONTRACT_STATE_ERROR ${file}: ${why}; stop allowed, miss not recorded (see ${STATE_ERROR_DOC})`;
+}
+
+const isObject = (v: unknown): v is Record<string, any> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const errText = (e: unknown) => (e as NodeJS.ErrnoException)?.code ?? (e instanceof Error ? e.message : String(e));
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** The `contract:` key and its indented lines, or null when the frontmatter has none. */
+export function contractBlock(frontmatter: string): string | null {
+  const lines = frontmatter.split('\n');
+  const start = lines.findIndex(l => /^contract:/.test(l));
+  if (start < 0) return null;
+  let end = start + 1;
+  while (end < lines.length && (!lines[end].trim() || /^\s/.test(lines[end]))) end++;
+  return lines.slice(start, end).join('\n');
+}
+
+export function parseContract(frontmatter: string): { contract: Contract } | { error: string } | null {
+  const block = contractBlock(frontmatter);
+  if (block === null) return null;
+  let doc: unknown;
+  try {
+    doc = Bun.YAML.parse(block);
+  } catch (e) {
+    return { error: `contract block is not valid YAML (${errText(e)})` };
+  }
+  return validateContract(isObject(doc) ? doc.contract : undefined);
+}
+
+const STRING_FIELDS = ['heading', 'match', 'task_name', 'marker', 'empty_marker', 'pass', 'fix', 'summary'] as const;
+const TASK_NAME = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const REGEX_FIELDS = ['match'] as const;
+
+/**
+ * Every default matcher string the checker uses, in one table: edit it here. A contract item's own marker or
+ * empty_marker replaces its row for that item. Markers are literal text in which a whole-word N is a number.
+ */
+export const DEFAULT_MATCHERS = {
+  /** selected_specialists_dispatched: the selection line. The names are the rest of the line; N = 0 selects none. */
+  specialistSelection: 'Dispatching N specialists:',
+  /** selected_specialists_dispatched: a line that means no specialist was selected. */
+  specialistsSkipped: 'specialists skipped',
+  /** Any contract: a line of the turn's final message, starting with this, means the skill ended the run early (met). A final STATUS: BLOCKED does too. */
+  earlyExit: 'Nothing to review',
+  /** outside_voice: the helper whose own result line counts, and the line it prints (OUTSIDE_STATUS: <status> ... pass=<pass>). */
+  outsideVoiceCommand: 'gstack-outside-voice',
+  outsideVoiceStatus: 'OUTSIDE_STATUS:',
+  /** outside_voice: the Codex preflight, whose non-ready mode line (not ready, not unverified) is the recorded skip. */
+  codexProbeCommand: 'gstack-codex-probe',
+  codexModeSkip: 'CODEX_MODE:',
+} as const;
+
+const PRECISION_GATE_COMMAND = 'gstack-review-precision';
+
+/**
+ * A marker as a pattern: literal text, case-insensitive, any run of spaces matching any whitespace, and a whole-word
+ * N matching a number (the first one captured as count). The names are the rest of that line.
+ */
+export function markerPattern(marker: string): RegExp {
+  const literal = (s: string) => s.split(/\s+/).map(escapeRe).join('\\s+');
+  const body = marker.split(/\bN\b/).map(literal).map((s, i) => (i === 0 ? s : `${i === 1 ? '(?<count>\\d+)' : '\\d+'}${s}`)).join('');
+  return new RegExp(`${body}\\s*(?<names>[^\\n]*)`, 'i');
+}
+
+export function validateContract(raw: unknown): { contract: Contract } | { error: string } {
+  if (!isObject(raw)) return { error: 'contract must be a mapping' };
+  if (raw.version !== 1) return { error: `contract version ${JSON.stringify(raw.version)} is not supported (expected 1)` };
+  if (!Array.isArray(raw.items) || !raw.items.length || raw.items.length > MAX_ITEMS) {
+    return { error: `contract items must be a list of 1 to ${MAX_ITEMS} items` };
+  }
+  const items: ContractItem[] = [];
+  const skipped: string[] = [];
+  for (const [n, item] of raw.items.entries()) {
+    if (!isObject(item)) return { error: `items[${n}] must be a mapping` };
+    const id = item.id;
+    if (typeof id !== 'string' || !ITEM_ID.test(id)) return { error: `items[${n}].id must match ${ITEM_ID}` };
+    if (items.some(i => i.id === id)) return { error: `duplicate item id ${id}` };
+    if (REMOVED_KINDS.includes(item.kind)) {
+      skipped.push(`${id}: kind ${item.kind} was removed from gstack, so this item is not checked; delete it from the contract`);
+      continue;
+    }
+    if (!(ITEM_KINDS as readonly string[]).includes(item.kind)) {
+      return { error: `${id}: unknown kind ${JSON.stringify(item.kind)} (expected one of ${ITEM_KINDS.join(', ')})` };
+    }
+    const out: ContractItem = { id, kind: item.kind };
+    for (const field of STRING_FIELDS) {
+      if (item[field] === undefined) continue;
+      if (typeof item[field] !== 'string' || !item[field].trim()) return { error: `${id}: ${field} must be a non-empty string` };
+      out[field] = item[field].trim();
+    }
+    for (const field of REGEX_FIELDS) {
+      if (out[field] === undefined) continue;
+      try { new RegExp(out[field] as string, 'i'); } catch { return { error: `${id}: ${field} is not a valid regular expression` }; }
+    }
+    if (out.kind === 'report_labels') {
+      if (!out.heading) return { error: `${id}: report_labels needs a heading` };
+      if (!Array.isArray(item.labels) || !item.labels.length || item.labels.some((l: unknown) => typeof l !== 'string' || !l.trim())) {
+        return { error: `${id}: report_labels needs labels, a list of non-empty strings` };
+      }
+      out.labels = item.labels.map((l: string) => l.trim());
+    }
+    if (item.precision_gate !== undefined) {
+      if (out.kind !== 'report_labels' || typeof item.precision_gate !== 'boolean') {
+        return { error: `${id}: precision_gate applies only to report_labels and must be a boolean` };
+      }
+      out.precision_gate = item.precision_gate;
+    }
+    if (out.kind === 'agent_dispatch' && !out.match) return { error: `${id}: agent_dispatch needs match` };
+    if (out.task_name !== undefined && out.kind !== 'agent_dispatch') return { error: `${id}: task_name applies only to agent_dispatch` };
+    if (out.task_name !== undefined && !TASK_NAME.test(out.task_name)) return { error: `${id}: task_name must match ${TASK_NAME}` };
+    if (out.kind === 'agent_dispatch' && out.marker) return { error: `${id}: agent_dispatch takes no marker until the checker can bind a marker to the dispatch it names (GST-1242)` };
+    if ((out.kind === 'outside_voice') !== (out.pass !== undefined) || (out.pass !== undefined && !/^[a-z][a-z0-9-]{0,31}$/.test(out.pass))) {
+      return { error: `${id}: outside_voice needs pass, a lowercase pass name, and only outside_voice takes pass` };
+    }
+    if (item.large_diff !== undefined) {
+      const ld = item.large_diff;
+      const names = isObject(ld) && Array.isArray(ld.names) ? ld.names : [];
+      if (out.kind !== 'selected_specialists_dispatched' || !isObject(ld) || typeof ld.marker !== 'string' || !/\bN\b/.test(ld.marker) ||
+        !Number.isInteger(ld.over) || ld.over < 0 || !names.length || names.some((n: unknown) => typeof n !== 'string' || !SAFE_SPECIALIST.test(n.trim()))) {
+        return { error: `${id}: large_diff applies only to selected_specialists_dispatched, as { marker: "<text with N>", over: <integer>, names: [<specialist>, ...] }` };
+      }
+      out.large_diff = { marker: ld.marker.trim(), over: ld.over, names: names.map((n: string) => n.trim()) };
+    }
+    items.push(out);
+  }
+  if (!items.length) return { error: `every item uses a removed kind (${skipped.join('; ')})` };
+  return { contract: skipped.length ? { version: 1, items, skipped } : { version: 1, items } };
+}
+
+/** One plain phrase per item, for the routing hint's "Done means" variant. */
+export function itemSummary(item: ContractItem): string {
+  if (item.summary) return item.summary;
+  switch (item.kind) {
+    case 'report_labels': return `a ${item.heading} with ${(item.labels ?? []).join(', ')}${item.precision_gate ? ' (plus gstack-review-precision gate when CRITICAL >= 1)' : ''}`;
+    case 'selected_specialists_dispatched': return 'one Agent dispatch per selected specialist';
+    case 'agent_dispatch': return `an Agent dispatch matching /${item.match}/`;
+    case 'outside_voice': return `gstack-outside-voice's own ${item.pass} status line, or the preflight's non-ready CODEX_MODE line`;
+  }
+}
+
+export type TranscriptEvent =
+  | { kind: 'prompt' | 'meta' | 'text'; line: number; text: string }
+  | { kind: 'tool_use'; line: number; id: string; name: string; input: Record<string, any> }
+  | { kind: 'tool_result'; line: number; id: string; text: string; isError: boolean }
+  /** Codex only: the model read, or Codex injected, a gstack-* SKILL.md (lib/codex-rollout.ts). */
+  | { kind: 'load'; line: number; skill: string; via: 'read' | 'injected' };
+/** format and subagent are set only on a Codex rollout; a Claude Code transcript leaves both out. */
+export interface Transcript { events: TranscriptEvent[]; sessionId: string | null; format?: 'codex'; subagent?: boolean }
+
+const META_PREFIX = /^\s*<(?:local-command-stdout|local-command-stderr|system-reminder|task-notification|user-prompt-submit-hook|bash-input|bash-stdout|bash-stderr)\b/;
+
+function blockText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content.filter(b => isObject(b) && typeof b.text === 'string').map(b => b.text).join('\n');
+}
+
+/**
+ * Main-thread events of a Claude Code transcript JSONL. Sidechain (subagent) records are skipped unless
+ * includeSidechain is set (a subagent's own agent-<id>.jsonl holds only sidechain records); unparseable lines (a
+ * partial last line) are skipped. A Codex rollout (first record session_meta) goes to parseCodexRollout instead.
+ * Throws UnknownShape when the file is not a transcript this parser knows.
+ */
+export function parseTranscript(text: string, opts: { includeSidechain?: boolean } = {}): Transcript {
+  if (isCodexRollout(text)) return parseCodexRollout(text);
+  const events: TranscriptEvent[] = [];
+  let sessionId: string | null = null;
+  let lines = 0;
+  let objects = 0;
+  let messages = 0;
+  for (const [idx, raw] of text.split('\n').entries()) {
+    if (!raw.trim()) continue;
+    lines++;
+    let rec: unknown;
+    try { rec = JSON.parse(raw); } catch { continue; }
+    if (!isObject(rec)) continue;
+    objects++;
+    const att = rec.type === 'attachment' && isObject(rec.attachment) ? rec.attachment : null;
+    if (att && att.type === 'queued_command' && att.commandMode === 'task-notification' && typeof att.prompt === 'string') {
+      if (rec.isSidechain !== true || opts.includeSidechain) events.push({ kind: 'meta', line: idx + 1, text: att.prompt });
+      continue;
+    }
+    if (rec.type !== 'user' && rec.type !== 'assistant') continue;
+    const line = idx + 1;
+    if (!isObject(rec.message)) throw new UnknownShape(`line ${line}: ${rec.type} record without a message object`);
+    const content = rec.message.content;
+    if (typeof content !== 'string' && !Array.isArray(content)) throw new UnknownShape(`line ${line}: message content is neither text nor a block list`);
+    messages++;
+    if (rec.isSidechain === true && !opts.includeSidechain) continue;
+    if (typeof rec.sessionId === 'string') sessionId = rec.sessionId;
+    const blocks = typeof content === 'string' ? [{ type: 'text', text: content }] : content;
+    for (const block of blocks) {
+      if (!isObject(block)) continue;
+      if (rec.type === 'assistant') {
+        if (block.type === 'text' && typeof block.text === 'string') events.push({ kind: 'text', line, text: block.text });
+        if (block.type === 'tool_use' && typeof block.name === 'string') {
+          events.push({ kind: 'tool_use', line, id: String(block.id ?? ''), name: block.name, input: isObject(block.input) ? block.input : {} });
+        }
+      } else if (block.type === 'tool_result') {
+        events.push({ kind: 'tool_result', line, id: String(block.tool_use_id ?? ''), text: blockText(block.content), isError: block.is_error === true });
+      } else if (block.type === 'text' && typeof block.text === 'string') {
+        events.push({ kind: rec.isMeta === true || META_PREFIX.test(block.text) ? 'meta' : 'prompt', line, text: block.text });
+      }
+    }
+  }
+  if (lines > 0 && objects === 0) throw new UnknownShape('no line is a JSON object');
+  if (objects > 0 && messages === 0) throw new UnknownShape('no user or assistant message records');
+  return { events, sessionId };
+}
+
+/**
+ * The transcript with the Stop payload's last_assistant_message as its final text, when the file does not end on it
+ * yet: Claude Code can fire Stop before it writes the turn's last message.
+ */
+export function withFinalMessage(t: Transcript, message: unknown): Transcript {
+  if (typeof message !== 'string' || !message.trim()) return t;
+  const lastPrompt = t.events.map(e => e.kind).lastIndexOf('prompt');
+  const lastText = t.events.slice(lastPrompt + 1).filter(e => e.kind === 'text').pop() as { text: string } | undefined;
+  if (lastText?.text.trim() === message.trim()) return t;
+  const line = (t.events[t.events.length - 1]?.line ?? 0) + 1;
+  return { ...t, events: [...t.events, { kind: 'text', line, text: message }] };
+}
+
+export function readTranscriptFile(file: string): string {
+  try {
+    const size = fs.statSync(file).size;
+    if (size > TRANSCRIPT_MAX_BYTES) throw new StateError(file, `transcript is ${size} bytes, over the ${TRANSCRIPT_MAX_BYTES} byte read limit`);
+    return fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    if (e instanceof StateError) throw e;
+    throw new StateError(file, `cannot read transcript (${errText(e)})`);
+  }
+}
+
+export const canonicalSkill = (name: string) => name.trim().toLowerCase().replace(/^\//, '').replace(/^gstack:/, '');
+export function sameSkill(a: string, b: string): boolean {
+  const x = canonicalSkill(a);
+  const y = canonicalSkill(b);
+  return x === y || x === `gstack-${y}` || `gstack-${x}` === y;
+}
+
+export interface SkillLoad { skill: string; at: number; line: number; via: 'skill-tool' | 'slash-command' | 'read' | 'injected' }
+
+/**
+ * Every skill load in order: a Skill tool call, a typed /command, or a Read of a SKILL.md under a skills/ directory (an
+ * installed skill, not a checkout's source). On Codex, the load events lib/codex-rollout.ts found.
+ */
+export function skillLoads(t: Transcript): SkillLoad[] {
+  const loads: SkillLoad[] = [];
+  t.events.forEach((e, at) => {
+    if (e.kind === 'load') {
+      loads.push({ skill: canonicalSkill(e.skill), at, line: e.line, via: e.via });
+    } else if (e.kind === 'tool_use' && e.name === 'Skill') {
+      const name = e.input.skill ?? e.input.command;
+      if (typeof name === 'string' && name.trim()) loads.push({ skill: canonicalSkill(name.split(/\s/)[0]), at, line: e.line, via: 'skill-tool' });
+    } else if (e.kind === 'tool_use' && e.name === 'Read' && typeof e.input.file_path === 'string') {
+      const m = /(?:^|[\\/])skills[\\/](?:.*[\\/])?([^\\/]+)[\\/]SKILL\.md$/.exec(e.input.file_path);
+      if (m) loads.push({ skill: canonicalSkill(m[1]), at, line: e.line, via: 'read' });
+    } else if (e.kind === 'prompt') {
+      const m = /<command-name>\s*\/?([^<\s]+)\s*<\/command-name>/.exec(e.text);
+      if (m) loads.push({ skill: canonicalSkill(m[1]), at, line: e.line, via: 'slash-command' });
+    }
+  });
+  return loads;
+}
+
+export const STATUS_RE = /^[ \t>*_-]*(?:\*\*|__)?(?:STATUS|Status)(?:\*\*|__)?[ \t]*(?:\*\*|__)?:[ \t]*(?:\*\*|__)?[ \t]*(DONE_WITH_CONCERNS|DONE|BLOCKED|NEEDS_CONTEXT)\b/m;
+const AGENT_TOOLS = /^(?:Agent|Task)$/;
+const SAFE_SPECIALIST = /^[A-Za-z0-9][A-Za-z0-9 _.-]{0,39}$/;
+const WAIVE_RE = /gstack-skill-contract["']?\s+waive\s+["']?([A-Za-z0-9][A-Za-z0-9_.-]*)["']?/;
+
+type ToolUse = Extract<TranscriptEvent, { kind: 'tool_use' }>;
+type ToolResult = Extract<TranscriptEvent, { kind: 'tool_result' }>;
+const isToolUse = (e: TranscriptEvent): e is ToolUse => e.kind === 'tool_use';
+const bashCommand = (e: TranscriptEvent) => (isToolUse(e) && e.name === 'Bash' ? String(e.input.command ?? '') : null);
+const agentText = (e: ToolUse) => [e.input.description, e.input.prompt, e.input.subagent_type, e.input.name].filter(v => typeof v === 'string').join('\n');
+
+export function labelValue(text: string, label: string): string | null {
+  const re = new RegExp(`^[ \\t>*_|-]*(?:\\*\\*|__)?${escapeRe(label)}[ \\t]*(?:\\*\\*|__)?[ \\t]*:[ \\t]*(?:\\*\\*|__)?(.*)$`, 'im');
+  const m = re.exec(text);
+  return m ? m[1].replace(/(?:\*\*|__)\s*$/, '').replace(/^`+|`+$/g, '').trim() : null;
+}
+
+export function isPlaceholder(value: string): boolean {
+  const v = value.trim();
+  return !v || /^\[[^\]]*\]$/.test(v) || /^<[^>]*>$/.test(v) || /^[A-Z_]+(?:\s*\|\s*[A-Z_]+)+$/.test(v) ||
+    /^(?:tbd|tba|todo|xxx|fixme|placeholder|\.{2,}|…|-+|—|\?+)$/i.test(v);
+}
+
+const KNOWN_SPECIALIST_NAME = /^(?:security|data[- _]?migration|api[- _]?contract|design|performance|state[- _]?machines?|testing|maintainability|simplification|cross[- _]?cutting|red[- _]?team)$/i;
+const NAMED_SPECIALIST_IN_LINE = /\b(?:security|data[- _]?migration|api[- _]?contract|design|performance|state[- _]?machines?|testing|maintainability|simplification|cross[- _]?cutting|red[- _]?team)\b/i;
+const SPECIALIST_CHECKLIST_RE = /(?:^|[\s"'`/(])review\/(?:specialists\/(security|data-migration|api-contract|performance|state-machines|testing|maintainability|simplification|cross-cutting|red-team)|design-checklist)\.md\b/i;
+const SPECIALIST_ROLE_RE = /\b(security|data[- ]migration|api[- ]contract|design|performance|state[- ]machines?|testing|maintainability|simplification|cross[- ]cutting|red[- ]team)\s+specialist\b/i;
+const SELECTION_BASH_CMD_RE = /\bgstack-review-(?:precision|plan)\b/i;
+const EXPLICIT_ZERO_REST = /^(?:none|0|skipped|n\/a)(?:\*\*|__)?(?=$|\n|[ \t]*[.)—–(]|\s+-\s)/i;
+const SPECIALIST_VARIANT_COUNTED = /(?:Dispatching|Selected|Launching|Running)\s+(?<count>\d+)\s+(?:(?:domain|focused|matched|applicable|parallel)\s+)?specialists?(?:\*\*|__)?\s*:\s*(?:\*\*|__)?(?<names>[^\n]*)/i;
+const SPECIALIST_VARIANT_NAMED = [
+  /(?:^|\n)[ \t>*_-]*(?:\*\*|__)?(?:Dispatching|Selected|Launching|Running)\s+(?:(?:domain|focused|matched|applicable)\s+)?specialists?(?:\*\*|__)?\s*:\s*(?<names>[^\n]*)/i,
+  /(?:^|\n)[ \t>*_-]*(?:\*\*|__)?Specialists?\s+selected(?:\*\*|__)?\s*:\s*(?<names>[^\n]*)/i,
+];
+const PAREN_SKIP_RE = /\b(?:skip(?:ped|ping)?|not\s+dispatched|excluded|capped|gated|omitted|unless)\b/i;
+const NAMED_SPECIALIST_GLOBAL = /\b(?:security|data[- _]?migration|api[- _]?contract|design|performance|state[- _]?machines?|testing|maintainability|simplification|cross[- _]?cutting|red[- _]?team)\b/gi;
+const SUBSET_SKIP_PREFIX = /\b(?:other|remaining|unmatched|non-matching|additional|extra)$/i;
+const NEGATED_SKIP_PREFIX = /\b(?:not|never|don't|do\s+not)$/i;
+const LINE_SKIP_LEAD = '(?:^|\\n)[ \\t>*_-]*(?:\\*\\*|__)?(?:(?:Review(?:[ \\t]+Army)?|Specialists?|Dispatch|Step[ \\t]+4\\.5)[ \\t]*:[ \\t]*|(?:Small|Tiny|Pure|Docs?|Config|Diff|Test|Single)[^\\n.:;!?]{0,40}(?:[ \\t]*[—–:][ \\t]*|[ \\t]+-[ \\t]+))?(?:\\*\\*|__)?';
+const SPECIALIST_SKIP_VARIANTS = [
+  new RegExp(`${LINE_SKIP_LEAD}(?:skipping|skipped)\\s+(?:all\\s+|domain\\s+|review[- ]army\\s+)?specialists?\\b`, 'i'),
+  new RegExp(`${LINE_SKIP_LEAD}specialists?\\s+(?:dispatch|fan[- ]out|review|selection)\\s+skipped\\b`, 'i'),
+  new RegExp(`${LINE_SKIP_LEAD}(?:no|0|zero)\\s+(?:domain\\s+|matched\\s+|applicable\\s+|review[- ]army\\s+)?specialists?\\s+(?:selected|dispatched|triggered|matched|needed|applicable|required|run|launched)\\b`, 'i'),
+  /(?:^|\n)[ \t>*_-]*(?:\*\*|__)?specialists?(?:\*\*|__)?\s*:\s*(?:none|0|skipped|n\/a)(?:\*\*|__)?(?=$|\n|[ \t]*[.)—–(]|\s+-\s)/i,
+];
+
+function parseNames(raw: string): string[] {
+  const end = raw.search(/\.\s|\.$|;\s*(?:Skipped|Gated|Capped|Excluded|Filtered)\s*:|\s(?:Skipped|Gated|Capped|Excluded|Filtered)\s*:|"(?=\s*\}|\s*,\s*"[a-z_]+":)|\}/i);
+  const preEnd = end < 0 ? raw : raw.slice(0, end);
+  const parenNames: string[] = [];
+  const slice = preEnd.replace(/\(([^)]*)\)/g, (_m, inner: string) => {
+    if (!PAREN_SKIP_RE.test(inner)) {
+      for (const hit of inner.matchAll(NAMED_SPECIALIST_GLOBAL)) {
+        const name = hit[0].trim();
+        if (name && !parenNames.some(p => p.toLowerCase() === name.toLowerCase())) parenNames.push(name);
+      }
+    }
+    return ' ';
+  });
+  const out: string[] = [];
+  for (const seg of slice.split(/,|;|\band\b/)) {
+    const parts = seg.split(/\s+[-–—]\s+/);
+    const head = parts[0].replace(/[\[\]()"'`*]/g, '').trim();
+    if (head && !/^none$/i.test(head)) out.push(head);
+    for (let i = 1; i < parts.length; i++) {
+      const candidate = parts[i].replace(/[\[\]()"'`*]/g, '').trim();
+      if (candidate && KNOWN_SPECIALIST_NAME.test(candidate)) out.push(candidate);
+    }
+  }
+  for (const name of parenNames) {
+    if (!out.some(existing => existing.toLowerCase() === name.toLowerCase())) out.push(name);
+  }
+  return out;
+}
+
+function parseCountedSelection(countRaw: string | undefined, namesRaw: string): string[] | null {
+  if (countRaw === '0') return [];
+  const parsed = parseNames(namesRaw);
+  if (!parsed.every(n => SAFE_SPECIALIST.test(n))) return null;
+  const declared = countRaw !== undefined ? Number(countRaw) : NaN;
+  if (Number.isInteger(declared) && declared > 0 && parsed.length < declared) return null;
+  return parsed;
+}
+
+function findUnquotedMatch(src: string, re: RegExp): RegExpExecArray | null {
+  const flags = re.flags.includes('g') ? re.flags : re.flags + 'g';
+  const g = new RegExp(re.source, flags);
+  for (const hit of src.matchAll(g)) {
+    if (hit.index !== undefined && !isQuotedInstructionLine(src, hit.index)) return hit;
+  }
+  return null;
+}
+
+function extractCountedSelection(src: string, marker: RegExp, allowVariants: boolean): string[] | null {
+  const m = findUnquotedMatch(src, marker);
+  if (m) {
+    const parsed = parseCountedSelection(m.groups?.count, m.groups?.names ?? '');
+    if (parsed !== null) return parsed;
+  }
+  if (!allowVariants) return null;
+  const counted = findUnquotedMatch(src, SPECIALIST_VARIANT_COUNTED);
+  if (counted) {
+    const parsed = parseCountedSelection(counted.groups?.count, counted.groups?.names ?? '');
+    if (parsed !== null) return parsed;
+  }
+  return null;
+}
+
+function extractNamedSelection(src: string, allowVariants: boolean): string[] | null {
+  if (!allowVariants) return null;
+  for (const re of SPECIALIST_VARIANT_NAMED) {
+    const named = findUnquotedMatch(src, re);
+    if (!named) continue;
+    const raw = (named.groups?.names ?? '').trim();
+    if (EXPLICIT_ZERO_REST.test(raw)) return [];
+    const parsed = parseNames(raw);
+    if (parsed.length > 0 && parsed.every(n => SAFE_SPECIALIST.test(n) && KNOWN_SPECIALIST_NAME.test(n))) return parsed;
+  }
+  return null;
+}
+
+function hasUnparseableCountedSelection(src: string, marker: RegExp, allowVariants: boolean): boolean {
+  const m = findUnquotedMatch(src, marker);
+  if (m && parseCountedSelection(m.groups?.count, m.groups?.names ?? '') === null) return true;
+  if (!allowVariants) return false;
+  const counted = findUnquotedMatch(src, SPECIALIST_VARIANT_COUNTED);
+  return Boolean(counted && parseCountedSelection(counted.groups?.count, counted.groups?.names ?? '') === null);
+}
+
+function isNamedOrListSkipRest(src: string, endIdx: number): boolean {
+  const nl = src.indexOf('\n', endIdx);
+  const rest = src.slice(endIdx, nl < 0 ? src.length : nl);
+  return /^\s*:/.test(rest) || NAMED_SPECIALIST_IN_LINE.test(rest);
+}
+
+function isQuotedInstructionLine(src: string, idx: number): boolean {
+  const lineStart = src.lastIndexOf('\n', idx) + 1;
+  const lineEnd = src.indexOf('\n', idx);
+  const line = src.slice(lineStart, lineEnd < 0 ? src.length : lineEnd);
+  const before = src.slice(lineStart, idx);
+  if (/\$DIFF_LINES\b/.test(line) || /\bprint\s*:?\s*["'`]/i.test(before)) return true;
+  const backticks = (before.match(/`/g) ?? []).length;
+  return backticks % 2 === 1;
+}
+
+function stripDiffLines(text: string): string {
+  const out: string[] = [];
+  let inHunk = false;
+  for (const line of text.split('\n')) {
+    if (/^(?:diff --git |@@\s)/.test(line)) { inHunk = true; continue; }
+    if (inHunk) {
+      if (/^(?:[ +-]|$|\\|index |--- |\+\+\+ )/.test(line)) continue;
+      inHunk = false;
+    }
+    if (/^[+-]/.test(line)) continue;
+    out.push(line);
+  }
+  return out.join('\n');
+}
+
+function matchFullSpecialistSkip(src: string, empty: RegExp, allowVariants: boolean): 'canonical' | 'variant' | null {
+  const m = findUnquotedMatch(src, empty);
+  if (m && m.index !== undefined) {
+    const before = src.slice(Math.max(0, m.index - 24), m.index).trimEnd();
+    if (!allowVariants || (!SUBSET_SKIP_PREFIX.test(before) && !NEGATED_SKIP_PREFIX.test(before) && !isNamedOrListSkipRest(m.groups?.names ?? '', 0))) return 'canonical';
+  }
+  if (!allowVariants) return null;
+  for (const re of SPECIALIST_SKIP_VARIANTS) {
+    const hit = findUnquotedMatch(src, re);
+    if (!hit || hit.index === undefined) continue;
+    const before = src.slice(Math.max(0, hit.index - 24), hit.index).trimEnd();
+    if (!SUBSET_SKIP_PREFIX.test(before) && !NEGATED_SKIP_PREFIX.test(before) && !isNamedOrListSkipRest(src, hit.index + hit[0].length)) return 'variant';
+  }
+  return null;
+}
+
+function requiredScopeSpecialists(run: TranscriptEvent[], size: number | null): string[] {
+  const req: string[] = [];
+  const add = (name: string) => { if (!req.includes(name)) req.push(name); };
+  const sm = bashScopeValue(run, 'SCOPE_STATE_MACHINE')?.toLowerCase() ?? null;
+  if (size !== null && size < 50) {
+    if (sm === 'true' || sm === 'unknown') add('state-machines');
+    return req;
+  }
+  if (bashScopeValue(run, 'SCOPE_AUTH')?.toLowerCase() === 'true') add('security');
+  if (bashScopeValue(run, 'SCOPE_MIGRATIONS')?.toLowerCase() === 'true') add('data-migration');
+  if (sm === 'true' || sm === 'unknown') add('state-machines');
+  if (bashScopeValue(run, 'SCOPE_API')?.toLowerCase() === 'true') add('api-contract');
+  if (bashScopeValue(run, 'SCOPE_FRONTEND')?.toLowerCase() === 'true') add('design');
+  return req;
+}
+
+function inferredSpecialistDispatches(agents: ToolUse[], excluded: string[] = []): string[] {
+  const skip = new Set(excluded.flatMap(n => {
+    const norm = n.toLowerCase().replace(/[\s_]+/g, '-');
+    return norm === 'cross-cutting' || norm === 'red-team' ? ['cross-cutting', 'red-team'] : [norm];
+  }));
+  const found: string[] = [];
+  for (const a of agents) {
+    const text = agentText(a);
+    const checklist = SPECIALIST_CHECKLIST_RE.exec(text);
+    if (checklist) {
+      const name = (checklist[1] ? checklist[1].toLowerCase() : 'design').replace(/[\s_]+/g, '-');
+      if (!skip.has(name) && !found.includes(name)) found.push(name);
+      continue;
+    }
+    const role = SPECIALIST_ROLE_RE.exec(text);
+    if (role) {
+      const name = role[1].toLowerCase().replace(/[\s_]+/g, '-');
+      if (!skip.has(name) && !found.includes(name)) found.push(name);
+      continue;
+    }
+    if (/\bspecialist\s+(?:code\s+)?reviewer\b/i.test(text) && !found.includes('specialist')) {
+      found.push('specialist');
+    }
+  }
+  return found;
+}
+
+function bashScopeValue(run: TranscriptEvent[], key: string): string | null {
+  const re = new RegExp(`^\\s*${escapeRe(key)}=(\\S+)`, 'i');
+  let last: string | null = null;
+  for (const r of bashResults(run)) {
+    for (const line of r.text.split('\n')) {
+      const m = re.exec(line);
+      if (m) last = m[1];
+    }
+  }
+  return last;
+}
+
+interface ItemCheck { met: boolean; detail: string; fix: string }
+
+/** Bash tool results in a run, by tool_use id: only a command's own output, never assistant text or a file the model read. */
+function bashResults(run: TranscriptEvent[]): Array<{ command: string; text: string; isError: boolean }> {
+  const results = new Map(run.filter((e): e is ToolResult => e.kind === 'tool_result').map(e => [e.id, e]));
+  return run.flatMap(e => {
+    const command = bashCommand(e);
+    const res = command === null ? undefined : results.get((e as ToolUse).id);
+    return command === null || res === undefined ? [] : [{ command, text: res.text, isError: res.isError }];
+  });
+}
+
+const REPORT_HEADER_COUNT_RE = /(?:^|\n)[ \t#>*_-]*(?:\*\*|__)?Pre-Landing Review(?:\*\*|__)?[ \t]*:?[^\n]*(?:\n(?![ \t>*_-]*(?:\*\*|__)?\[INFORMATIONAL\])[^\n]{0,120})?\b([1-9]\d*)\s+critical\b(?!\s+(?:path|section|regression|note)\b)/i;
+const REPORT_PAREN_COUNT_RE = /\(\s*([1-9]\d*)\s+critical\b/i;
+const REPORT_JSON_CRITICAL_RE = /(?:"severity"\s*:\s*"CRITICAL"|"blocking"\s*:\s*true\b|"critical"\s*:\s*[1-9]\d*\b)/i;
+const CRITICAL_LEAD_LINE_RE = /^(?:[ \t>*_-]|\d+\.)*(?:\*\*|__)?CRITICAL[ \t]*(?:(?:\*\*|__)?[ \t]*[:—–-]|[:—–-][ \t]*(?:\*\*|__)?)[ \t]*(.*)$/i;
+const ZERO_CRITICAL_VALUE_RE = /^(?:(?:none|n\/a)\b|0(?:\s|$|\s+(?:critical|blocking|issues?|findings?|blockers?)\b)|no\s+(?:critical|blocking|issues?|findings?|blockers?)\b)/i;
+const INFORMATIONAL_LINE_RE = /^(?:[ \t>*_-]|\d+\.)*(?:\*\*|__)?\[INFORMATIONAL\]|\bblocking\s*:\s*no\b/i;
+const PRECISION_GATE_SEG_RE = /(?:^|[\s(`"'])[^\s(`"']*gstack-review-precision["']?\s+gate(?:\s|$)/;
+const PRECISION_GATE_ECHO_SEG_RE = /^\s*(?:echo|printf)\b/;
+const PATH_LINE_RE = /(?:^|[\s(`"'`])((?:@[A-Za-z0-9_.-]+\/)?[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+:\d+|\.?[A-Za-z0-9_-]+\.[A-Za-z0-9]+:\d+)/g;
+
+function stripInlineCode(line: string): string {
+  return line.replace(/`[^`]*`/g, ' ');
+}
+
+function isCriticalLeadLine(line: string): boolean {
+  const m = CRITICAL_LEAD_LINE_RE.exec(line);
+  if (!m) return false;
+  const cleaned = m[1]!
+    .trim()
+    .replace(/^(?:\*\*|__)+/, '')
+    .trim()
+    .replace(/(?:\*\*|__)+$/, '')
+    .trim()
+    .replace(/^\(([^()]+)\)[.!;:]*$/, '$1')
+    .trim();
+  if (!cleaned) return false;
+  return !ZERO_CRITICAL_VALUE_RE.test(cleaned);
+}
+
+function isCriticalFindingLine(line: string): boolean {
+  if (INFORMATIONAL_LINE_RE.test(line)) return false;
+  const clean = stripInlineCode(line);
+  return (
+    /^(?:[ \t>*_-]|\d+\.)*(?:\*\*|__)?\[CRITICAL\]/i.test(clean) ||
+    /\((?:[^)\n]*,\s*)?blocking\s*:\s*yes\b/i.test(clean) ||
+    /^(?:[ \t>*_-]|\d+\.)*blocking\s*:\s*yes\b/i.test(clean) ||
+    isCriticalLeadLine(clean)
+  );
+}
+
+const REPORT_ZERO_HEADER_RE = /(?:Pre-Landing Review(?:\*\*|__)?[ \t]*:?[^\n]*\(\s*0\s+critical\b|Pre-Landing Review(?:\*\*|__)?[ \t]*:[ \t]*No issues found\b)/i;
+
+function scanReportLines(reportText: string): {
+  headerCriticalCount: number;
+  findingAnchors: Array<string | null>;
+  jsonCriticalCount: number;
+} {
+  let headerCriticalCount = 0;
+  const headerMatch = REPORT_HEADER_COUNT_RE.exec(reportText);
+  if (headerMatch?.[1]) headerCriticalCount = Math.max(headerCriticalCount, Number(headerMatch[1]));
+  const hasExplicitZeroHeader = REPORT_ZERO_HEADER_RE.test(reportText);
+
+  const findingAnchors: Array<string | null> = [];
+  let jsonCriticalCount = 0;
+  let inCodeFence = false;
+  for (const line of reportText.split('\n')) {
+    const trimmed = line.trim();
+    if (/^```/.test(trimmed)) {
+      inCodeFence = !inCodeFence;
+      continue;
+    }
+    if (inCodeFence || /^(?:\{\s*"|\[\s*\{)/.test(trimmed)) {
+      if (!hasExplicitZeroHeader && REPORT_JSON_CRITICAL_RE.test(trimmed)) {
+        const sevCount = trimmed.match(/"severity"\s*:\s*"CRITICAL"/gi)?.length ?? 0;
+        const blkCount = trimmed.match(/"blocking"\s*:\s*true\b/gi)?.length ?? 0;
+        const critNum = /"critical"\s*:\s*([1-9]\d*)\b/i.exec(trimmed);
+        jsonCriticalCount += Math.max(sevCount, blkCount, critNum ? Number(critNum[1]) : 0, 1);
+      }
+      continue;
+    }
+    if (!INFORMATIONAL_LINE_RE.test(line)) {
+      const parenMatch = REPORT_PAREN_COUNT_RE.exec(stripInlineCode(line));
+      if (parenMatch?.[1]) headerCriticalCount = Math.max(headerCriticalCount, Number(parenMatch[1]));
+    }
+    if (!isCriticalFindingLine(line)) continue;
+    PATH_LINE_RE.lastIndex = 0;
+    const first = PATH_LINE_RE.exec(line);
+    findingAnchors.push(first?.[1] ? normalizeAnchorToken(first[1]) : null);
+  }
+  return { headerCriticalCount, findingAnchors, jsonCriticalCount };
+}
+
+export function reportEmitsCritical(reportText: string): boolean {
+  const { headerCriticalCount, findingAnchors, jsonCriticalCount } = scanReportLines(reportText);
+  return headerCriticalCount > 0 || findingAnchors.length > 0 || jsonCriticalCount > 0;
+}
+
+function normalizeAnchorToken(raw: string): string {
+  return raw.replace(/^\.\//, '').replace(/\\/g, '/');
+}
+
+function extractBalancedJsonObject(text: string, start: number): string | null {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0) return text.slice(start, i + 1);
+    }
+  }
+  return null;
+}
+
+function parseGateAcceptedAnchors(output: string): { acceptedCount: number; anchorCounts: Map<string, number> } | null {
+  const jsonStart = /\{\s*"acceptedBlockers"\s*:/.exec(output);
+  if (jsonStart) {
+    const rawObj = extractBalancedJsonObject(output, jsonStart.index);
+    if (rawObj) {
+      try {
+        const parsed = JSON.parse(rawObj) as { acceptedBlockers?: Array<{ path?: string; line?: number; anchors?: Array<{ path?: string; line?: number }> }> };
+        if (!Array.isArray(parsed.acceptedBlockers)) return null;
+        const anchorCounts = new Map<string, number>();
+        for (const b of parsed.acceptedBlockers) {
+          const perBlocker = new Set<string>();
+          if (typeof b?.path === 'string' && Number.isInteger(b?.line)) {
+            perBlocker.add(normalizeAnchorToken(`${b.path}:${b.line}`));
+          }
+          if (Array.isArray(b?.anchors)) {
+            for (const a of b.anchors) {
+              if (typeof a?.path === 'string' && Number.isInteger(a?.line)) {
+                perBlocker.add(normalizeAnchorToken(`${a.path}:${a.line}`));
+              }
+            }
+          }
+          for (const tok of perBlocker) anchorCounts.set(tok, (anchorCounts.get(tok) ?? 0) + 1);
+        }
+        return { acceptedCount: parsed.acceptedBlockers.length, anchorCounts };
+      } catch {
+        return null;
+      }
+    }
+  }
+  if (!/(?:^|\n)\s*Pre-Landing Review:/.test(output)) return null;
+  const countMatch = /Pre-Landing Review:[^\n]*\(\s*(\d+)\s+critical\b/i.exec(output);
+  const { findingAnchors } = scanReportLines(output);
+  const anchorCounts = new Map<string, number>();
+  for (const a of findingAnchors) {
+    if (a) anchorCounts.set(a, (anchorCounts.get(a) ?? 0) + 1);
+  }
+  const acceptedCount = countMatch ? Number(countMatch[1]) : findingAnchors.length;
+  return { acceptedCount, anchorCounts };
+}
+
+function commandInvokesPrecisionGate(command: string): boolean {
+  const segments = command.split(/\|\||&&|[|;\n]/);
+  return segments.some(seg => !PRECISION_GATE_ECHO_SEG_RE.test(seg) && PRECISION_GATE_SEG_RE.test(seg));
+}
+
+function ranPrecisionGate(run: TranscriptEvent[], reportText: string): boolean {
+  const { headerCriticalCount, findingAnchors, jsonCriticalCount } = scanReportLines(reportText);
+  const reportedCount = Math.max(findingAnchors.length, headerCriticalCount, jsonCriticalCount, 1);
+  const reportedAnchorCounts = new Map<string, number>();
+  for (const a of findingAnchors) {
+    if (a) reportedAnchorCounts.set(a, (reportedAnchorCounts.get(a) ?? 0) + 1);
+  }
+  for (const r of bashResults(run)) {
+    if (r.isError) continue;
+    if (!commandInvokesPrecisionGate(r.command)) continue;
+    const parsed = parseGateAcceptedAnchors(r.text);
+    if (!parsed || parsed.acceptedCount < reportedCount) continue;
+    if (reportedAnchorCounts.size > 0 && parsed.anchorCounts.size > 0) {
+      let allMatched = true;
+      for (const [anchor, need] of reportedAnchorCounts) {
+        if ((parsed.anchorCounts.get(anchor) ?? 0) < need) {
+          allMatched = false;
+          break;
+        }
+      }
+      if (!allMatched) continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+function codexLoadedPrePrecisionSkill(run: TranscriptEvent[]): boolean {
+  for (const e of run) {
+    if (e.kind !== 'tool_result' && e.kind !== 'meta') continue;
+    if (e.text.includes('## Done means') && /Pre-Landing Review/i.test(e.text)) {
+      return !e.text.includes(PRECISION_GATE_COMMAND);
+    }
+  }
+  return false;
+}
+
+/** The largest N a Bash result printed on a line matching marker (a marker with N), or null when none did. */
+function bashCount(run: TranscriptEvent[], marker: string): number | null {
+  const re = new RegExp(`^\\s*(?:${markerPattern(marker).source})`, 'i');
+  const counts = bashResults(run).flatMap(r => r.text.split('\n').map(l => re.exec(l)?.groups?.count).filter((c): c is string => !!c).map(Number));
+  return counts.length ? Math.max(...counts) : null;
+}
+
+/**
+ * Item kinds a Codex run never checks: Codex suppresses the resolver that renders their step (REVIEW_ARMY for
+ * /review's specialists), so its SKILL.md never asks for them. test/skill-contract-codex.test.ts pins this list to
+ * hosts/codex.ts and the Done means resolver.
+ */
+export const CODEX_SKIPPED_KINDS: readonly ItemKind[] = ['selected_specialists_dispatched'];
+/** Kinds that check the Codex outside voice: a Codex-hosted run's outside voice is Claude Code, so a Codex rollout skips them. */
+export const CODEX_HOST_SKIPPED_KINDS: readonly ItemKind[] = ['outside_voice'];
+
+function checkItem(item: ContractItem, run: TranscriptEvent[], codex: boolean): ItemCheck {
+  const texts = run.filter(e => e.kind === 'text').map(e => (e as { text: string }).text);
+  const agents = run.filter((e): e is ToolUse => isToolUse(e) && AGENT_TOOLS.test(e.name));
+  switch (item.kind) {
+    case 'report_labels': {
+      const heading = item.heading as string;
+      const labels = item.labels ?? [];
+      const headingRe = new RegExp(escapeRe(heading), 'i');
+      const source = [...texts].reverse().find(t => headingRe.test(t));
+      if (!source) return { met: false, detail: `no ${heading} found`, fix: item.fix ?? `print the ${heading} with real values for ${labels.join(', ')}` };
+      const after = source.slice(source.search(headingRe));
+      const bad = labels.filter(label => { const v = labelValue(after, label); return v === null || isPlaceholder(v); });
+      const needsPrecisionGate = item.precision_gate === true && reportEmitsCritical(after) && !(codex && codexLoadedPrePrecisionSkill(run));
+      const missingPrecisionGate = needsPrecisionGate && !ranPrecisionGate(run, after);
+      if (bad.length && missingPrecisionGate) {
+        return {
+          met: false,
+          detail: `${heading} lacks a real value for ${bad.join(', ')} and reports CRITICAL findings without running gstack-review-precision gate`,
+          fix: item.fix ?? `fill ${bad.join(', ')} in the ${heading} and pipe candidate findings JSONL to gstack-review-precision gate --repo . --format text`,
+        };
+      }
+      if (bad.length) {
+        return { met: false, detail: `${heading} lacks a real value for ${bad.join(', ')}`, fix: item.fix ?? `fill ${bad.join(', ')} in the ${heading} with real values` };
+      }
+      if (missingPrecisionGate) {
+        return {
+          met: false,
+          detail: `${heading} reports CRITICAL findings without running gstack-review-precision gate`,
+          fix: item.fix ?? `pipe candidate findings JSONL to gstack-review-precision gate --repo . --format text before finalizing the ${heading}`,
+        };
+      }
+      return {
+        met: true,
+        detail: needsPrecisionGate
+          ? `${heading} has all ${labels.length} labels and ran gstack-review-precision gate`
+          : `${heading} has all ${labels.length} labels`,
+        fix: '',
+      };
+    }
+    case 'selected_specialists_dispatched': {
+      const markerText = item.marker ?? DEFAULT_MATCHERS.specialistSelection;
+      const marker = markerPattern(markerText);
+      const empty = markerPattern(item.empty_marker ?? DEFAULT_MATCHERS.specialistsSkipped);
+      const allowSelectionVariants = !item.marker || /\bspecialists\b/i.test(markerText);
+      const allowSkipVariants = !item.empty_marker;
+      const bashCmds = new Map<string, string>();
+      for (const e of run) {
+        const cmd = bashCommand(e);
+        if (cmd !== null) bashCmds.set((e as ToolUse).id, cmd);
+      }
+      const erroredToolIds = new Set(run.filter((e): e is Extract<TranscriptEvent, { kind: 'tool_result' }> => e.kind === 'tool_result' && e.isError).map(e => e.id));
+      const successfulAgents = agents.filter(a => !erroredToolIds.has(a.id));
+      const cleanedSources = run
+        .filter(e => {
+          if (e.kind === 'text') return true;
+          if (e.kind !== 'tool_result') return false;
+          const cmd = bashCmds.get(e.id);
+          if (cmd === undefined) return false;
+          return !allowSelectionVariants || SELECTION_BASH_CMD_RE.test(cmd);
+        })
+        .map(e => (e.kind === 'tool_result' ? stripDiffLines((e as { text: string }).text) : (e as { text: string }).text))
+        .reverse();
+      let explicitSelection: string[] | null = null;
+      let invalidSelection = false;
+      for (const src of cleanedSources) {
+        const parsed = extractCountedSelection(src, marker, allowSelectionVariants);
+        if (parsed !== null) { explicitSelection = parsed; break; }
+        if (hasUnparseableCountedSelection(src, marker, allowSelectionVariants)) { invalidSelection = true; break; }
+      }
+      if (explicitSelection === null && !invalidSelection) {
+        for (const src of cleanedSources) {
+          const parsed = extractNamedSelection(src, allowSelectionVariants);
+          if (parsed !== null) { explicitSelection = parsed; break; }
+        }
+      }
+      const sizeMarker = item.large_diff?.marker ?? 'DIFF_LINES: N';
+      const size = bashCount(run, sizeMarker);
+      const sm = bashScopeValue(run, 'SCOPE_STATE_MACHINE')?.toLowerCase() ?? null;
+      const scopeRequired = allowSelectionVariants ? requiredScopeSpecialists(run, size) : [];
+      const large = item.large_diff && size !== null && size > item.large_diff.over ? item.large_diff : null;
+      let explicitSkipKind: 'canonical' | 'variant' | null = null;
+      if (explicitSelection === null && !invalidSelection) {
+        for (const src of cleanedSources) {
+          const kind = matchFullSpecialistSkip(src, empty, allowSkipVariants);
+          if (kind !== null) { explicitSkipKind = kind; break; }
+        }
+      }
+      let names: string[] | null = explicitSelection;
+      if (names === null && explicitSkipKind === 'canonical') {
+        names = allowSkipVariants && (sm === 'true' || sm === 'unknown') ? ['state-machines'] : [];
+      } else if (names === null && explicitSkipKind === 'variant') {
+        if (size !== null && size < 50) {
+          names = sm === 'true' || sm === 'unknown' ? ['state-machines'] : [];
+        } else if (scopeRequired.length === 0) {
+          names = [];
+        }
+      }
+      let directDispatched: string[] = [];
+      if (names === null && !invalidSelection && allowSelectionVariants && allowSkipVariants) {
+        directDispatched = inferredSpecialistDispatches(successfulAgents, item.large_diff?.names ?? []);
+        if (directDispatched.length > 0) {
+          names = scopeRequired;
+        } else if (size !== null && size < 50) {
+          if (sm === 'false') names = [];
+          else if (sm === 'true' || sm === 'unknown') names = ['state-machines'];
+        }
+      }
+      if (names === null) return { met: false, detail: 'no specialist selection line found', fix: item.fix ?? 'print the specialist selection line, then dispatch one Agent per selected specialist' };
+      const forms = (n: string) => {
+        const norm = n.toLowerCase().replace(/[\s_]+/g, '-');
+        const names = norm === 'cross-cutting' || norm === 'red-team' ? [n, 'cross-cutting', 'red-team'] : [n];
+        const base = names.flatMap(x => [x, x.replace(/\s+/g, '-'), x.replace(/\s+/g, '_'), x.replace(/[-_]+/g, ' ')].map(f => f.toLowerCase()));
+        const singular = base.flatMap(f => (f.length > 4 && f.endsWith('s') ? [f.slice(0, -1)] : []));
+        return [...new Set([...base, ...singular])];
+      };
+      const required = [...names, ...(large?.names ?? []).filter(x => !names!.some(n => forms(n).includes(x.toLowerCase())))];
+      if (!required.length) {
+        return {
+          met: true,
+          detail: directDispatched.length ? `dispatched specialists directly (${directDispatched.join(', ')})` : 'no specialists selected',
+          fix: '',
+        };
+      }
+      const why = large ? `; ${large.marker.replace(/\bN\b/, String(size))} is over ${large.over}, so ${large.names.join(', ')} is required` : '';
+      const missing = required.filter(n => !successfulAgents.some(a => forms(n).some(f => agentText(a).toLowerCase().includes(f))));
+      return missing.length
+        ? { met: false, detail: `selected ${names.join(', ') || 'none'}${why}; no Agent dispatch for ${missing.join(', ')}`, fix: item.fix ?? `dispatch an Agent for ${missing.join(', ')}` }
+        : { met: true, detail: `dispatched ${required.join(', ')}${why}`, fix: '' };
+    }
+    case 'agent_dispatch': {
+      const re = new RegExp(item.match as string, 'i');
+      const legacy = (item.match as string).toLowerCase() === 'defensive-security and chaos engineer'
+        ? /Think like an attacker and a chaos engineer/i
+        : null;
+      const matches = (a: ToolUse) => {
+        const text = agentText(a);
+        return re.test(text) || (legacy !== null && legacy.test(text));
+      };
+      if (codex) {
+        if (agents.some(matches)) return { met: true, detail: `a spawn_agent call matches /${item.match}/`, fix: '' };
+        const legacyTaskName = item.task_name === 'edge-case-audit' ? 'adversarial' : null;
+        if (item.task_name && agents.some(a => a.input.sealed === true && (a.input.task_name === item.task_name || (legacyTaskName !== null && a.input.task_name === legacyTaskName)))) {
+          return { met: true, detail: `spawn_agent started ${item.task_name} with an encrypted message`, fix: '' };
+        }
+        const fix = item.task_name
+          ? `start the subagent pass with spawn_agent (task_name "${item.task_name}", its message matching /${item.match}/), then wait_agent for its result`
+          : `start the subagent pass matching /${item.match}/ with spawn_agent, then wait_agent for its result`;
+        return { met: false, detail: `no spawn_agent call matches /${item.match}/`, fix: item.fix ?? fix };
+      }
+      return agents.some(matches)
+        ? { met: true, detail: `an Agent dispatch matches /${item.match}/`, fix: '' }
+        : { met: false, detail: `no Agent dispatch matches /${item.match}/`, fix: item.fix ?? `dispatch the Agent pass matching /${item.match}/` };
+    }
+    case 'outside_voice': {
+      // Only a tool's own output counts: never assistant text, and never a line the command spells out itself (echo 'OUTSIDE_STATUS: ...').
+      const acceptedPasses = item.pass === 'edge-case'
+        ? ['edge-case', 'adversarial']
+        : item.pass === 'adversarial'
+          ? ['adversarial', 'edge-case']
+          : [item.pass as string];
+      const passMatchers = acceptedPasses.map(p => ({
+        ownPass: new RegExp(`--pass\\s+['"]?${escapeRe(p)}['"]?(?:\\s|$)`),
+        status: new RegExp(`^${escapeRe(DEFAULT_MATCHERS.outsideVoiceStatus)} \\S+ .*\\bpass=${escapeRe(p)}(?:\\s|$)`),
+      }));
+      const mode = new RegExp(`^${escapeRe(DEFAULT_MATCHERS.codexModeSkip)} [a-z_]+(?: \\([a-z_]+\\))?$`);
+      const skip = new RegExp(`^${escapeRe(DEFAULT_MATCHERS.codexModeSkip)} (?!ready\\b|unverified\\b)[a-z_]+(?: \\([a-z_]+\\))?$`);
+      const own = (r: { command: string; text: string }, re: RegExp) => r.text.split('\n').map(l => l.trim()).filter(l => l && re.test(l) && !r.command.includes(l));
+      let lastMode: string | undefined;
+      for (const r of bashResults(run)) {
+        if (r.command.includes(DEFAULT_MATCHERS.outsideVoiceCommand)) {
+          for (const { ownPass, status } of passMatchers) {
+            if (!ownPass.test(r.command)) continue;
+            const line = own(r, status)[0];
+            if (line) return { met: true, detail: `Bash printed "${line.slice(0, 160)}"`, fix: '' };
+          }
+        } else if (r.command.includes(DEFAULT_MATCHERS.codexProbeCommand)) {
+          lastMode = own(r, mode).at(-1) ?? lastMode;
+        }
+      }
+      if (lastMode && skip.test(lastMode)) return { met: true, detail: `Bash printed "${lastMode.slice(0, 160)}"`, fix: '' };
+      return {
+        met: false, detail: `no ${DEFAULT_MATCHERS.outsideVoiceCommand} run printed its ${DEFAULT_MATCHERS.outsideVoiceStatus} line for pass=${item.pass}, and no preflight printed a non-ready ${DEFAULT_MATCHERS.codexModeSkip}`,
+        fix: item.fix ?? `when the preflight prints CODEX_MODE: ready or unverified, run the ${item.pass} pass's ${DEFAULT_MATCHERS.outsideVoiceCommand} command through Bash, unchanged, so it prints its own ${DEFAULT_MATCHERS.outsideVoiceStatus} line`,
+      };
+    }
+  }
+}
+
+/** Waivers in a run: item id -> reason, from waive Bash calls whose result (if any) is not an error. */
+function waivers(run: TranscriptEvent[], skill: string, results: Map<string, ToolResult>): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const e of run) {
+    const cmd = bashCommand(e);
+    const m = cmd === null ? null : WAIVE_RE.exec(cmd);
+    if (!m || !cmd) continue;
+    const reason = /--reason[= ]\s*(?:"([^"]*)"|'([^']*)'|(\S+))/.exec(cmd);
+    const text = reason ? (reason[1] ?? reason[2] ?? reason[3] ?? '').trim() : '';
+    const skillFlag = /--skill[= ]\s*["']?([^\s"']+)/.exec(cmd);
+    if (!text || (skillFlag && !sameSkill(skillFlag[1], skill)) || results.get((e as ToolUse).id)?.isError) continue;
+    out.set(m[1], text);
+  }
+  return out;
+}
+
+export interface ItemResult { id: string; kind: ItemKind; status: 'met' | 'missing' | 'waived'; detail: string; fix: string; reason?: string }
+export interface CheckResult {
+  skill: string;
+  version: 1;
+  loaded: boolean;
+  load: SkillLoad | null;
+  items: ItemResult[];
+  missing: string[];
+  waived: string[];
+  /** every item met or waived: nothing to block on */
+  met: boolean;
+  /** every item met with no waiver: what follow-rate metrics count */
+  follow: boolean;
+  statusLine: string | null;
+  pendingQuestion: boolean;
+  pendingAgents: string[];
+}
+
+const COMMAND_NAME_RE = /<command-name>\s*([^<]+?)\s*<\/command-name>/i;
+const COMMAND_ARGS_RE = /<command-args>([\s\S]*?)<\/command-args>/i;
+const ENV_ASSIGN_TOKEN_RE = /^[A-Za-z_][A-Za-z0-9_]*=[^\s"'\`;|&<>()]+$/;
+const FLAG_WITH_VALUE = new Set(['--base', '--branch', '--diff-base', '--force', '--model', '--pass', '--scope', '--target', '-b', '-f', '-m']);
+const SHELL_SEP_RE = /^(?:;|&&|\|\||\|)/;
+
+function parseLeadingOptionTokens(raw: string): string[] {
+  const line = raw.split(/[\r\n]/, 1)[0]?.trim() ?? '';
+  if (!line) return [];
+  const rawTokens = line.split(/\s+/);
+  const out: string[] = [];
+  let expectValue = false;
+  for (const tok of rawTokens) {
+    if (!tok || SHELL_SEP_RE.test(tok) || /^["'`]/.test(tok) || /["'`;|&]$/.test(tok)) break;
+    if (expectValue) {
+      if (tok.startsWith('-')) {
+        expectValue = false;
+      } else {
+        expectValue = false;
+        continue;
+      }
+    }
+    if (tok === '--') break;
+    if (/^--?[A-Za-z0-9][A-Za-z0-9_=-]*$/.test(tok)) {
+      out.push(tok);
+      expectValue = FLAG_WITH_VALUE.has(tok.toLowerCase());
+      continue;
+    }
+    if (ENV_ASSIGN_TOKEN_RE.test(tok)) {
+      out.push(tok);
+      continue;
+    }
+    break;
+  }
+  return out;
+}
+
+function flagReasonFromOptionTokens(tokens: readonly string[]): string | undefined {
+  for (const tok of tokens) {
+    const low = tok.toLowerCase();
+    if (low === '--no-voice' || low === 'gstack_no_voice=1' || low === 'gstack_no_voice=true') return '--no-voice';
+    if (low === 'codex_mode=disabled') return 'CODEX_MODE=disabled';
+  }
+  return undefined;
+}
+
+function flagReasonFromUserText(text: string, skill: string): string | undefined {
+  const cmdArgs = COMMAND_ARGS_RE.exec(text);
+  if (cmdArgs && /^\s*<command-(?:message|name)>/i.test(text)) {
+    const cmdName = COMMAND_NAME_RE.exec(text);
+    if (!cmdName || !sameSkill(cmdName[1], skill)) return undefined;
+    return flagReasonFromOptionTokens(parseLeadingOptionTokens(cmdArgs[1]));
+  }
+  const baseSkill = canonicalSkill(skill).replace(/^gstack-/, '');
+  const escaped = baseSkill.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const headRe = new RegExp(
+    `^(?:(?:please\\s+)?run\\s+)?(?:env\\s+)?((?:[A-Za-z_][A-Za-z0-9_]*=[^\\s"'\x60;|&<>()]+\\s+)*)\\/(?:gstack-)?${escaped}(?=$|\\s)([\\s\\S]*)`,
+    'i',
+  );
+  const m = headRe.exec(text.trim());
+  if (!m) return undefined;
+  const envTokens = m[1] ? m[1].trim().split(/\s+/).filter(t => ENV_ASSIGN_TOKEN_RE.test(t)) : [];
+  return flagReasonFromOptionTokens(envTokens) ?? flagReasonFromOptionTokens(parseLeadingOptionTokens(m[2] ?? ''));
+}
+
+function outsideVoiceAutoWaiveReason(events: TranscriptEvent[], load: SkillLoad, skill: string, env?: NodeJS.ProcessEnv): string | undefined {
+  for (let i = load.at; i >= 0; i--) {
+    const e = events[i];
+    if (e.kind === 'prompt') {
+      const r = flagReasonFromUserText(e.text, skill);
+      if (r) return r;
+      break;
+    }
+  }
+  if (env) {
+    const envDisabled = envOutsideVoiceDisabled(env);
+    if (envDisabled) return envDisabled;
+    if (readStoredCodexReviews(env).value === 'disabled') return 'codex_reviews=disabled';
+  }
+  return undefined;
+}
+
+/**
+ * The contract against one run of the skill: from its load (the last one, or the one at loadLine) to its next load.
+ * On a Codex rollout, items of a CODEX_SKIPPED_KINDS kind are left out. Pure of ambient state unless opts.env is passed.
+ */
+export function checkContract(t: Transcript, skill: string, contract: Contract, opts: { loadLine?: number; env?: NodeJS.ProcessEnv } = {}): CheckResult {
+  const events = t.events;
+  const loads = skillLoads(t).filter(l => sameSkill(l.skill, skill));
+  const load = (opts.loadLine === undefined ? loads[loads.length - 1] : loads.find(l => l.line === opts.loadLine)) ?? null;
+  const next = load ? loads.find(l => l.at > load.at) : undefined;
+  const run = load ? events.slice(load.at + 1, next?.at) : [];
+  const results = new Map<string, ToolResult>();
+  for (const e of run) if (e.kind === 'tool_result') results.set(e.id, e);
+  const waived = load ? waivers(run, skill, results) : new Map<string, string>();
+  const outsideVoiceAutoWaive = load && contract.items.some(i => i.kind === 'outside_voice')
+    ? outsideVoiceAutoWaiveReason(events, load, skill, opts.env)
+    : undefined;
+  const { statusLine, pendingQuestion, finalText } = turnEnd(t);
+  const exitMarker = new RegExp(`^[ \\t>*_-]*${markerPattern(DEFAULT_MATCHERS.earlyExit).source}`, 'im');
+  const endedEarly = !!finalText && run.includes(finalText as TranscriptEvent) && exitMarker.test(finalText.text);
+  const earlyExit = !load ? null : statusLine === 'BLOCKED' ? 'STATUS: BLOCKED' : endedEarly ? DEFAULT_MATCHERS.earlyExit : null;
+  const codex = t.format === 'codex';
+  const checked = codex ? contract.items.filter(item => !CODEX_SKIPPED_KINDS.includes(item.kind) && !CODEX_HOST_SKIPPED_KINDS.includes(item.kind)) : contract.items;
+  const items: ItemResult[] = load ? checked.map(item => {
+    if (earlyExit) return { id: item.id, kind: item.kind, status: 'met', detail: `the skill ended the run early (${earlyExit})`, fix: '' };
+    const r = checkItem(item, run, codex);
+    if (r.met) return { id: item.id, kind: item.kind, status: 'met', detail: r.detail, fix: '' };
+    const legacyWaiver = item.id === 'edge-case-audit' ? waived.get('adversarial-pass') : undefined;
+    const reason = waived.get(item.id) ?? legacyWaiver ?? (item.kind === 'outside_voice' ? outsideVoiceAutoWaive : undefined);
+    return reason ? { id: item.id, kind: item.kind, status: 'waived', detail: r.detail, fix: r.fix, reason } : { id: item.id, kind: item.kind, status: 'missing', detail: r.detail, fix: r.fix };
+  }) : [];
+  const pendingAgents = run.flatMap((e, i) => {
+    if (!isToolUse(e) || !AGENT_TOOLS.test(e.name)) return [];
+    const result = results.get(e.id);
+    if (!result) return [e.id];
+    const resultAt = run.indexOf(result);
+    const ids = [e.id, ...[...result.text.matchAll(/\b(?:agent|task)[_ -]?id["']?\s*[:=]\s*["']?([\w-]+)/gi)].map(m => m[1])].filter(Boolean);
+    const named = ids.map(id => new RegExp(`(?:^|[^\\w-])${escapeRe(id)}(?:[^\\w-]|$)`));
+    const notified = run.slice(resultAt + 1).some(n => n.kind === 'meta' && named.some(re => re.test(n.text)));
+    const background = e.input.run_in_background === true || /\basync agent launched\b/i.test(result.text);
+    return background && i < resultAt && !notified ? [e.id] : [];
+  });
+  const missing = items.filter(i => i.status === 'missing').map(i => i.id);
+  const waivedIds = items.filter(i => i.status === 'waived').map(i => i.id);
+  return {
+    skill, version: 1, loaded: !!load, load, items, missing, waived: waivedIds,
+    met: !!load && missing.length === 0, follow: !!load && missing.length === 0 && waivedIds.length === 0,
+    statusLine, pendingQuestion, pendingAgents,
+  };
+}
+
+export interface TurnEnd { statusLine: string | null; pendingQuestion: boolean; finalText?: { text: string } }
+
+/** How the last turn ends: its last text's STATUS line, and whether it waits on the user (NEEDS_CONTEXT, an AskUserQuestion call, or a closing question). */
+export function turnEnd(t: Transcript): TurnEnd {
+  const lastPrompt = t.events.map(e => e.kind).lastIndexOf('prompt');
+  const turn = t.events.slice(lastPrompt + 1).filter(e => e.kind === 'text' || e.kind === 'tool_use');
+  const final = turn[turn.length - 1];
+  const finalText = [...turn].reverse().find(e => e.kind === 'text') as { text: string } | undefined;
+  const statusLine = finalText ? STATUS_RE.exec(finalText.text)?.[1] ?? null : null;
+  const lastParagraph = (finalText?.text ?? '').trim().split(/\n\s*\n/).pop() ?? '';
+  const pendingQuestion = statusLine === 'NEEDS_CONTEXT' || (final !== undefined && isToolUse(final) && /AskUserQuestion$/.test(final.name)) ||
+    (final !== undefined && final.kind === 'text' && /\?[\s*_)"']*$/.test(lastParagraph));
+  return { statusLine, pendingQuestion, finalText };
+}
+
+/** A final turn: a STATUS line other than NEEDS_CONTEXT, a turn that does not wait on the user, or a session no human answers. sessionKind runs only in the last case. */
+export function isFinalTurn(end: Pick<TurnEnd, 'statusLine' | 'pendingQuestion'>, sessionKind: () => string): boolean {
+  if (end.statusLine && end.statusLine !== 'NEEDS_CONTEXT') return true;
+  if (!end.pendingQuestion) return true;
+  const kind = sessionKind();
+  return kind === 'headless' || kind === 'unattended';
+}
+
+/**
+ * The block text for a headless or unattended final turn while Agents this run started are still running: ending the
+ * turn ends the session there, so their results would never arrive (GEVA-590).
+ */
+export function agentsRunningMessage(skill: string, agents: string[]): string {
+  return `SKILL_CONTRACT_AGENTS_RUNNING ${skill}: ${agents.length} background Agent dispatch${agents.length === 1 ? '' : 'es'} this run started ${agents.length === 1 ? 'is' : 'are'} still running (${agents.join(', ')}). ` +
+    'No one answers this session, so ending the turn now ends it and their results never arrive. Wait for each completion notice, then finish the skill with their results.';
+}
+
+/** The one agent-facing block text (gate rev 2, E1). It never names the off switch: that is for humans, in the docs and setup. */
+export function blockMessage(result: CheckResult, bin: string): string {
+  const fixes = result.items.filter(i => i.status === 'missing').map(i => `${i.id}: ${i.fix}`).join('; ');
+  const preserve = sameSkill(result.skill, 'review')
+    ? ' In your follow-up response, preserve and re-emit the complete final review summary and any requested structured findings/JSON block so prior verified blockers are never dropped.'
+    : '';
+  return `SKILL_CONTRACT_UNMET ${result.skill} (contract v1): missing ${result.missing.join(', ')}. Fix: ${fixes}.${preserve} ` +
+    `If an item truly does not apply, run '${bin.replaceAll("'", "'\\''")}' waive <item> --reason "<why>" (this session only; counted as a miss for follow). This blocks once.`;
+}
+
+export type ContractLookup =
+  | { skill: string; file: string; contract: Contract }
+  | { skill: string; file: string | null; error: string; reason: 'not-found' | 'no-contract' | 'invalid' };
+
+/** The contract of an installed skill (by frontmatter name or directory), or of an explicit SKILL.md. */
+export function lookupContract(skill: string, skillsDir: string, skillFile?: string): ContractLookup {
+  let file: string | null = skillFile ?? null;
+  let frontmatter: string | null = null;
+  if (file) {
+    try { frontmatter = readFrontmatter(file); } catch (e) { return { skill, file, error: `cannot read ${file} (${errText(e)})`, reason: 'not-found' }; }
+  } else {
+    const found = scanInstalledSkills(skillsDir).skills.find(s => sameSkill(s.name, skill) || sameSkill(path.basename(path.dirname(s.file)), skill));
+    if (found) { file = found.file; frontmatter = found.frontmatter; }
+  }
+  if (!file) return { skill, file, error: `no installed skill named ${skill} under ${skillsDir}`, reason: 'not-found' };
+  const parsed = frontmatter === null ? null : parseContract(frontmatter);
+  if (parsed === null) return { skill, file, error: `${file} declares no contract`, reason: 'no-contract' };
+  return 'error' in parsed ? { skill, file, error: `${file}: ${parsed.error}`, reason: 'invalid' } : { skill, file, contract: parsed.contract };
+}
+
+/** gstack's own checkout (this file is lib/skill-contract.ts). */
+const GSTACK_ROOT = path.resolve(import.meta.dir, '..');
+
+/**
+ * The contract of a skill the transcript loaded. Claude Code: the installed skill (installedSkillsDir). Codex: its
+ * installed SKILL.md keeps only name and description, so the contract comes from gstack's own copy of the skill,
+ * <gstack>/<name without gstack->/SKILL.md (GSTACK_INSTALLED_SKILLS_DIR replaces <gstack>).
+ */
+export function transcriptContract(t: Transcript, skill: string, env: NodeJS.ProcessEnv = process.env): ContractLookup {
+  if (t.format !== 'codex') return lookupContract(skill, installedSkillsDir(env));
+  const dir = env.GSTACK_INSTALLED_SKILLS_DIR || GSTACK_ROOT;
+  const name = canonicalSkill(skill);
+  const names = /^[a-z0-9][a-z0-9_-]*$/.test(name) ? [name.replace(/^gstack-/, ''), name] : [];
+  const file = names.map(n => path.join(dir, n, 'SKILL.md')).find(f => fs.existsSync(f));
+  return file ? lookupContract(skill, dir, file) : { skill, file: null, error: `no gstack skill named ${skill} under ${dir}`, reason: 'not-found' };
+}
+
+export type Outcome = 'met' | 'met_waived' | 'blocked' | 'met_after_block' | 'miss' | 'deferred';
+/** deferred_agents: the Agent dispatches still running at the last stop the hook let through unchecked; deferred_at: when that set was first seen; agents_blocked_at: when the hook first held a headless run for them. */
+export interface RunRecord { skill: string; load_line: number; outcome: Outcome; missing: string[]; waived: string[]; blocked_at?: string; deferred_agents?: string[]; deferred_at?: string; agents_blocked_at?: string; updated_at: string }
+/** The same Agent dispatches still running this long after the stop that first saw them count as stalled. */
+export const AGENT_STALL_MS = 10 * 60 * 1000;
+export interface SessionRecord { version: 1; session_id: string; transcript_path: string; runs: Record<string, RunRecord> }
+
+export function recordsDir(env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(resolveStateRoot(env), 'skill-contracts');
+}
+
+export function recordPath(sessionId: string, env: NodeJS.ProcessEnv = process.env): string {
+  const safe = sessionId.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 128);
+  if (!safe) throw new StateError(recordsDir(env), 'hook payload has no session_id');
+  return path.join(recordsDir(env), `${safe}.json`);
+}
+
+export const runKey = (skill: string, load: SkillLoad) => `${canonicalSkill(skill)}@${load.line}`;
+
+export function readRecord(file: string): SessionRecord | null {
+  let text: string;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException)?.code === 'ENOENT' || (e as NodeJS.ErrnoException)?.code === 'ENOTDIR') return null;
+    throw new StateError(file, `cannot read record (${errText(e)})`);
+  }
+  let rec: unknown;
+  try { rec = JSON.parse(text); } catch { throw new StateError(file, 'corrupt record (not JSON)'); }
+  if (!isObject(rec) || rec.version !== 1 || typeof rec.session_id !== 'string' || !isObject(rec.runs)) {
+    throw new StateError(file, 'corrupt record (unexpected shape)');
+  }
+  return rec as SessionRecord;
+}
+
+export function writeRecord(file: string, rec: SessionRecord): void {
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    atomicWriteSync(file, `${JSON.stringify(rec, null, 2)}\n`, { mode: 0o600 });
+  } catch (e) {
+    throw new StateError(file, `cannot write record (${errText(e)})`);
+  }
+}
+
+/**
+ * Block at most once per skill run: an unmet contract blocks unless this run was already blocked, which makes it a miss.
+ * A run recorded met, met_waived or met_after_block is final: later unrelated turns in the session never reopen it.
+ */
+export function nextOutcome(prev: RunRecord | undefined, result: CheckResult): { outcome: Outcome; block: boolean } {
+  if (prev && (prev.outcome === 'met' || prev.outcome === 'met_waived' || prev.outcome === 'met_after_block')) return { outcome: prev.outcome, block: false };
+  if (result.met) return { outcome: prev?.blocked_at ? 'met_after_block' : result.waived.length ? 'met_waived' : 'met', block: false };
+  return prev?.blocked_at ? { outcome: 'miss', block: false } : { outcome: 'blocked', block: true };
+}
+
+/** Count one unknown transcript shape in $GSTACK_STATE_ROOT/hooks/skill-contract.canary.json; returns the new count, 0 when it cannot be written. */
+export function bumpCanary(why: string, env: NodeJS.ProcessEnv = process.env): number {
+  try {
+    const file = path.join(resolveStateRoot(env), 'hooks', 'skill-contract.canary.json');
+    let count = 0;
+    try { count = Number(JSON.parse(fs.readFileSync(file, 'utf8')).count) || 0; } catch { /* first one */ }
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    atomicWriteSync(file, `${JSON.stringify({ count: count + 1, last_cause: why, updated_at: new Date().toISOString() })}\n`, { mode: 0o600 });
+    return count + 1;
+  } catch {
+    return 0;
+  }
+}
+
+export interface ReportRow { session: string; skill: string; outcome: Outcome | 'fixed_after_block'; missing: string[]; waived: string[]; transcript: string }
+
+/** Every recorded run; a run still marked blocked or deferred is re-checked against its transcript when a recheck is given. */
+export function reportRows(records: SessionRecord[], recheck?: (rec: SessionRecord, run: RunRecord) => CheckResult | null): ReportRow[] {
+  return records.flatMap(rec => Object.values(rec.runs).map(run => {
+    const row: ReportRow = { session: rec.session_id, skill: run.skill, outcome: run.outcome, missing: run.missing, waived: run.waived, transcript: rec.transcript_path };
+    if ((run.outcome !== 'blocked' && run.outcome !== 'deferred') || !recheck) return row;
+    const again = recheck(rec, run);
+    if (!again) return row;
+    if (!again.met) return { ...row, outcome: 'miss' as const, missing: again.missing, waived: again.waived };
+    return { ...row, outcome: run.outcome === 'blocked' ? 'fixed_after_block' as const : 'met' as const, missing: [], waived: again.waived };
+  }));
+}
+
+/** A miss for follow: blocked and never fixed, stopped again unmet, or met only through a waiver. */
+export const isMiss = (row: ReportRow) => row.outcome === 'blocked' || row.outcome === 'miss' || row.waived.length > 0;
+
+export function readAllRecords(env: NodeJS.ProcessEnv = process.env): { records: SessionRecord[]; errors: string[] } {
+  const dir = recordsDir(env);
+  const records: SessionRecord[] = [];
+  const errors: string[] = [];
+  let names: string[] = [];
+  try { names = fs.readdirSync(dir).filter(n => n.endsWith('.json')).sort(); } catch { return { records, errors }; }
+  for (const name of names) {
+    try {
+      const rec = readRecord(path.join(dir, name));
+      if (rec) records.push(rec);
+    } catch (e) {
+      errors.push(e instanceof StateError ? `${e.file}: ${e.why}` : String(e));
+    }
+  }
+  return { records, errors };
+}

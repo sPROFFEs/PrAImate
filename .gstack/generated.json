@@ -1,0 +1,56 @@
+{
+  "$schema": "https://github.com/garrytan/gstack/docs/pregate.md#generated-v1",
+  "entries": [
+    {
+      "id": "skill-docs",
+      "command": "bun run gen:skill-docs --host all",
+      "outputs": [
+        "SKILL.md",
+        "*/SKILL.md",
+        "*/sections/*.md",
+        "review/design-checklist.md",
+        "qa/templates/functional-report-template.md",
+        "openclaw/gstack-*-CLAUDE.md",
+        "lib/dom-dump.js",
+        "gstack/llms.txt",
+        "agents-digest/gstack-AGENTS.md",
+        "bin/gstack-doctor-components.sh",
+        "docs/context-bill.md"
+      ],
+      "inputs": [
+        "SKILL.md.tmpl",
+        "*/SKILL.md.tmpl",
+        "*/sections/*.tmpl",
+        "*/sections/manifest.json",
+        "*/templates/*.tmpl",
+        "openclaw/*.tmpl",
+        "hosts/**",
+        "model-overlays/**",
+        "scripts/gen-skill-docs.ts",
+        "scripts/gen-llms-txt.ts",
+        "scripts/gen-agents-digest.ts",
+        "scripts/gen-doctor-components.ts",
+        "scripts/discover-skills.ts",
+        "scripts/external-skill-names.ts",
+        "scripts/models.ts",
+        "scripts/resolvers/**",
+        "lib/doctor-components.ts",
+        "lib/dom-dump-script.ts",
+        "lib/context-bill.ts",
+        "lib/context-bill-markdown.ts",
+        "bin/gstack-context-bill",
+        "docs/context-bill-measured.json",
+        "packs/skill-packs.json",
+        "VERSION"
+      ],
+      "note": "every host render plus the agents digest, llms.txt, the doctor component table and docs/context-bill.md"
+    },
+    {
+      "id": "ship-goldens",
+      "command": "bun scripts/gen-ship-goldens.ts",
+      "outputs": ["test/fixtures/golden/*-ship-SKILL.md"],
+      "inputs": ["ship/SKILL.md.tmpl", "ship/sections/manifest.json", "hosts/**", "scripts/resolvers/**", "scripts/gen-skill-docs.ts", "VERSION"],
+      "note": "byte-pinned renders of /ship for the claude, codex, factory and agy hosts (test/host-config.test.ts)"
+    }
+  ]
+}
