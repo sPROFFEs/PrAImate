@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestNormalizeEndpoint(t *testing.T) {
@@ -129,6 +130,41 @@ func TestListCanonicalModelsPrefersRoutableIDsAndFallsBack(t *testing.T) {
 	models, err = ListCanonicalModels(context.Background(), srv.URL, "")
 	if err != nil || len(models) != 1 || models[0] != "qwen" {
 		t.Fatalf("fallback models: %v, %v", models, err)
+	}
+}
+
+func TestModelDiscoveryLeavesTimeForOpenAIModels(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" && r.URL.RawQuery == "" {
+			_, _ = io.WriteString(w, `{"data":[{"id":"qwen"}]}`)
+			return
+		}
+		// A proxy blackholes the optional canonical and Ollama requests.
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	for _, probe := range []struct {
+		name string
+		list func(context.Context, string, string) ([]string, error)
+	}{{"canonical", ListCanonicalModels}, {"standard", ListModels}} {
+		t.Run(probe.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
+			defer cancel()
+			models, err := probe.list(ctx, srv.URL, "")
+			if err != nil || len(models) != 1 || models[0] != "qwen" {
+				t.Fatalf("models=%v err=%v", models, err)
+			}
+		})
+	}
+}
+
+func TestModelDiscoveryReportsInvalidEndpoint(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	models, err := ListCanonicalModels(context.Background(), srv.URL+"/wrong", "")
+	if err == nil || !strings.Contains(err.Error(), "HTTP 404") || len(models) != 0 {
+		t.Fatalf("models=%v err=%v", models, err)
 	}
 }
 
