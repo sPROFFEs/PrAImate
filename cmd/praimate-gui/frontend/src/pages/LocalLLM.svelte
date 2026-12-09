@@ -28,9 +28,9 @@
 
   async function load() {
     try {
-      hosts = (await api.listLocalHosts()) || []
-      if (!hosts.length) {
-        hosts = [{
+      let savedHosts = (await api.listLocalHosts()) || []
+      if (!savedHosts.length) {
+        savedHosts = [{
           id: 'default',
           name: 'Default Host',
           endpoint: 'http://localhost:11434',
@@ -40,6 +40,8 @@
           isDefault: true
         }]
       }
+      const drafts = hosts.filter(h => h.draft && !savedHosts.some(saved => saved.id === h.id))
+      hosts = [...savedHosts, ...drafts]
       if (!selectedHostId || !hosts.some(h => h.id === selectedHostId)) {
         const def = hosts.find(h => h.isDefault) || hosts[0]
         selectedHostId = def.id
@@ -77,6 +79,7 @@
       removeApiKey: false,
       contextTokens: 0,
       outputTokens: 0,
+      draft: true,
       isDefault: hosts.length === 0
     }
     hosts = [...hosts, newH]
@@ -104,7 +107,12 @@
       models = res
       selectedModels = new Set(res) // select all by default on probe
     } catch (e) {
-      if (activeHost.id === id && activeHost.endpoint === endpoint) error = String(e)
+      if (activeHost.id === id && activeHost.endpoint === endpoint) {
+        const detail = String(e)
+        error = /deadline exceeded|timed? out|timeout/i.test(detail)
+          ? `${detail}. Check that the host is reachable from the machine running PrAImate.`
+          : detail
+      }
     } finally {
       testing = false
     }
@@ -150,7 +158,8 @@
     try {
       activeHost.contextTokens = Number(activeHost.contextTokens) || 0
       activeHost.outputTokens = Number(activeHost.outputTokens) || 0
-      await api.saveLocalHost(activeHost)
+      const { draft, ...host } = activeHost
+      await api.saveLocalHost(host)
       activeHost.apiKey = ''
       activeHost.removeApiKey = false
       showChangeKey = false
@@ -176,14 +185,25 @@
   }
 
   async function deleteCurrentHost() {
+    const { id, name, draft } = activeHost
     const ok = await showConfirm({
-      title: 'Delete Host',
-      message: `Delete host configuration "${activeHost.name}"?`
+      title: draft ? 'Discard Host' : 'Delete Host',
+      message: draft ? `Discard unsaved host "${name}"?` : `Delete host configuration "${name}"?`
     })
     if (!ok) return
+    if (draft) {
+      hosts = hosts.filter(h => h.id !== id)
+      if (selectedHostId === id) {
+        const next = hosts.find(h => h.isDefault) || hosts[0]
+        if (next) selectHost(next.id)
+        else await load()
+      }
+      notice = 'Draft discarded.'
+      return
+    }
     try {
-      await api.deleteLocalHost(activeHost.id)
-      selectedHostId = ''
+      await api.deleteLocalHost(id)
+      if (selectedHostId === id) selectedHostId = ''
       await load()
       notice = 'Host deleted.'
     } catch (e) {
@@ -281,7 +301,9 @@
   <div class="row" style="align-items: center; justify-content: space-between; margin-bottom: 12px">
     <div class="card-title" style="margin:0">Host Settings — {activeHost.name}</div>
     <div class="row" style="gap:6px">
-      {#if !activeHost.isDefault}
+      {#if activeHost.draft}
+        <button class="btn sm" on:click={deleteCurrentHost} disabled={saving}>Discard Host</button>
+      {:else if !activeHost.isDefault}
         <button class="btn sm" on:click={makeDefaultHost} title="Set as primary default host for sessions">Set as Default</button>
         <button class="btn sm danger" on:click={deleteCurrentHost}>Delete Host</button>
       {/if}
@@ -379,7 +401,7 @@
     <div class="row" style="align-items:center; justify-content:space-between; margin-bottom:10px">
       <div>
         <strong style="font-size:14px">{models.length} model(s) detected on {activeHost.name}</strong>
-        <div class="card-sub">Select the models you want to make available to your CLIs.</div>
+        <div class="card-sub">{activeHost.draft ? 'Save this host before registering its models in a CLI.' : 'Select the models you want to make available to your CLIs.'}</div>
       </div>
       <div class="row" style="gap:6px">
         <button class="btn sm" on:click={() => selectAllModels(true)}>Select All</button>
@@ -400,13 +422,13 @@
       </div>
 
       <div class="row" style="margin-top:16px; flex-wrap:wrap; gap:10px; align-items:center">
-        <button class="btn primary" on:click={() => applySelectedModels('praimate-cli')} disabled={!!applyBusy || !selectedModels.size}>
+        <button class="btn primary" on:click={() => applySelectedModels('praimate-cli')} disabled={activeHost.draft || !!applyBusy || !selectedModels.size}>
           {applyBusy === 'praimate-cli' ? 'Applying…' : `Apply ${selectedModels.size} model(s) to PrAImate CLI`}
         </button>
-        <button class="btn" on:click={() => applySelectedModels('opencode')} disabled={!!applyBusy || !selectedModels.size}>
+        <button class="btn" on:click={() => applySelectedModels('opencode')} disabled={activeHost.draft || !!applyBusy || !selectedModels.size}>
           {applyBusy === 'opencode' ? 'Applying…' : `Apply ${selectedModels.size} model(s) to OpenCode / PrAImate Code`}
         </button>
-        <button class="btn" on:click={() => applySelectedModels('openclaude')} disabled={!!applyBusy || !selectedModels.size}>
+        <button class="btn" on:click={() => applySelectedModels('openclaude')} disabled={activeHost.draft || !!applyBusy || !selectedModels.size}>
           {applyBusy === 'openclaude' ? 'Applying…' : `Apply to OpenClaude`}
         </button>
       </div>

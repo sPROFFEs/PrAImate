@@ -101,8 +101,14 @@ func ListModels(ctx context.Context, endpoint, apiKey string) ([]string, error) 
 	if cli.Transport != nil {
 		defer cli.CloseIdleConnections()
 	}
+	return listModels(ctx, cli, endpoint, apiKey)
+}
 
-	if models, err := tryOllamaTags(ctx, cli, endpoint, apiKey); err == nil && len(models) > 0 {
+func listModels(ctx context.Context, cli *http.Client, endpoint, apiKey string) ([]string, error) {
+	probe, cancel := optionalModelProbe(ctx)
+	models, err := tryOllamaTags(probe, cli, endpoint, apiKey)
+	cancel()
+	if err == nil && len(models) > 0 {
 		return models, nil
 	}
 	return tryOpenAIModels(ctx, cli, endpoint, apiKey)
@@ -123,11 +129,22 @@ func ListCanonicalModels(ctx context.Context, endpoint, apiKey string) ([]string
 	if cli.Transport != nil {
 		defer cli.CloseIdleConnections()
 	}
-	models, err := tryOpenAIModelsPath(ctx, cli, base, apiKey, "/v1/models?prefix=canonical")
+	probe, cancel := optionalModelProbe(ctx)
+	models, err := tryOpenAIModelsPath(probe, cli, base, apiKey, "/v1/models?prefix=canonical")
+	cancel()
 	if err == nil && len(models) > 0 {
 		return models, nil
 	}
-	return ListModels(ctx, endpoint, apiKey)
+	return listModels(ctx, cli, base, apiKey)
+}
+
+func optionalModelProbe(ctx context.Context) (context.Context, context.CancelFunc) {
+	// An unsupported or slow optional endpoint must leave time for /v1/models.
+	timeout := 3 * time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		timeout = min(timeout, time.Until(deadline)/3)
+	}
+	return context.WithTimeout(ctx, timeout)
 }
 
 // addBearer attaches Authorization: Bearer <key> when key is non-empty.
