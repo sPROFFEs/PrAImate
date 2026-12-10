@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -422,5 +423,22 @@ func TestNativeContextRejectionRetriesWithoutReplayingTools(t *testing.T) {
 	}
 	if data, err := os.ReadFile(filepath.Join(root, "result.txt")); err != nil || string(data) != "done" {
 		t.Fatalf("write lost: %q %v", data, err)
+	}
+}
+
+func TestIncrementalCompactionPreservesModelHistory(t *testing.T) {
+	messages := []nativeMessage{{Role: "system", Content: "keep the workspace clean"}}
+	for i := 0; i < 80; i++ {
+		messages = append(messages, nativeMessage{Role: "user", Content: "inspect the old task"}, nativeMessage{Role: "assistant", Content: strings.Repeat("sample reply ", 40), Reasoning: "earlier reasoning"})
+	}
+	messages = append(messages, nativeMessage{Role: "user", Content: "última petición"},
+		nativeMessage{Role: "assistant", ToolCalls: []nativeToolCall{nativeCall("receipt", "read_file", `{"path":"file.txt"}`)}},
+		nativeMessage{Role: "tool", ToolCallID: "receipt", Content: strings.Repeat("relevant output ", 500)})
+	for _, budget := range []int{300, 2048, 4096, 65536} {
+		want, wantChanged, wantErr := compactNativeContext(messages, budget, nativeMessageTokens)
+		got, changed, err := compactNativeTokenContext(messages, budget)
+		if fmt.Sprint(err) != fmt.Sprint(wantErr) || changed != wantChanged || !reflect.DeepEqual(got, want) {
+			t.Fatalf("incremental budget %d differs from full measurement: changed=%t err=%v", budget, changed, err)
+		}
 	}
 }

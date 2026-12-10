@@ -14,9 +14,11 @@ import (
 
 // A scrollback-friendly view: no alternate screen, redraw loop or TUI dependency.
 type sessionView struct {
-	out   io.Writer
-	color bool
-	width int
+	out         io.Writer
+	color       bool
+	width       int
+	oldest      int64
+	historyChat string
 }
 
 func (v sessionView) style(text, code string) string {
@@ -36,11 +38,32 @@ func (v sessionView) banner(version, workspace, id string) {
 
 const recentHistoryLimit = 20
 
-func (v sessionView) restoreHistory(ctx context.Context, c *core.Core, chatID string) error {
+func (v *sessionView) restoreHistory(ctx context.Context, c *core.Core, chatID string) error {
 	messages, err := c.ListRecentConversationMessages(ctx, chatID, recentHistoryLimit)
 	if err != nil {
 		return fmt.Errorf("load saved chat history: %w", err)
 	}
+	v.oldest, v.historyChat = 0, chatID
+	if len(messages) > 0 {
+		v.oldest = messages[0].ID
+	}
+	v.history(messages)
+	return nil
+}
+
+func (v *sessionView) olderHistory(ctx context.Context, c *core.Core, chatID string) error {
+	if v.historyChat != chatID || v.oldest == 0 {
+		return v.restoreHistory(ctx, c, chatID)
+	}
+	messages, err := c.ListConversationMessagesBefore(ctx, chatID, v.oldest, recentHistoryLimit)
+	if err != nil {
+		return err
+	}
+	if len(messages) == 0 {
+		fmt.Fprintln(v.out, "No earlier messages.")
+		return nil
+	}
+	v.oldest = messages[0].ID
 	v.history(messages)
 	return nil
 }

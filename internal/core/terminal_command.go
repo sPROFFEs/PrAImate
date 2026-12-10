@@ -3,9 +3,11 @@ package core
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -39,38 +41,80 @@ func InteractiveCLICommand(cli, model string) (string, []string, error) {
 
 var openCodeMiniCommand = regexp.MustCompile(`(?m)^[ \t]+mini[ \t]+\S`)
 
+type openCodeHelpEntry struct {
+	modified, expires time.Time
+	size              int64
+	text              string
+}
+
+var openCodeHelpCache = struct {
+	sync.Mutex
+	entries map[string]openCodeHelpEntry
+}{entries: make(map[string]openCodeHelpEntry)}
+
+func openCodeProcessCommand(ctx context.Context, binary string, args []string) (*exec.Cmd, error) {
+	command, process, err := OpenCodeInteractiveProcess(binary, args)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(ctx, command, args...)
+	cmd.SysProcAttr = process
+	hideConsole(cmd)
+	return cmd, nil
+}
+
+func openCodeHelp(ctx context.Context, binary, cwd string) string {
+	info, err := os.Stat(binary)
+	if err != nil {
+		return ""
+	}
+	openCodeHelpCache.Lock()
+	entry := openCodeHelpCache.entries[binary]
+	openCodeHelpCache.Unlock()
+	if entry.size == info.Size() && entry.modified.Equal(info.ModTime()) && time.Now().Before(entry.expires) {
+		return entry.text
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	cmd, err := openCodeProcessCommand(ctx, binary, []string{"--help"})
+	if err != nil {
+		return ""
+	}
+	cmd.WaitDelay = 500 * time.Millisecond
+	cmd.Dir = cwd
+	help, err := cmd.Output()
+	if err != nil || len(help) > 256<<10 {
+		return ""
+	}
+	entry = openCodeHelpEntry{info.ModTime(), time.Now().Add(time.Minute), info.Size(), string(help)}
+	openCodeHelpCache.Lock()
+	if len(openCodeHelpCache.entries) >= 32 {
+		clear(openCodeHelpCache.entries)
+	}
+	openCodeHelpCache.entries[binary] = entry
+	openCodeHelpCache.Unlock()
+	return entry.text
+}
+
+func openCodeHelpFlag(help, flag string) bool {
+	for _, line := range strings.Split(help, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) > 0 && strings.TrimSuffix(fields[0], ",") == flag {
+			return true
+		}
+	}
+	return false
+}
+
 // OpenCode 2.x accepts --model in run and mini. Its full TUI entry point
 // removed that flag. Inspect the resolved executable, which may be an older
 // bundled PrAImate Code or a user-managed OpenCode, before launching it.
 func OpenCodeInteractiveArgs(ctx context.Context, binary, cwd string, args []string) []string {
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	command, process, err := OpenCodeInteractiveProcess(binary, []string{"--help"})
-	if err != nil {
+	help := openCodeHelp(ctx, binary, cwd)
+	if !openCodeMiniCommand.MatchString(help) {
 		return args
 	}
-	cmd := exec.CommandContext(ctx, command, "--help")
-	cmd.SysProcAttr = process
-	cmd.WaitDelay = 500 * time.Millisecond
-	hideConsole(cmd)
-	cmd.Dir = cwd
-	help, err := cmd.Output()
-	if err != nil || !openCodeMiniCommand.Match(help) {
-		return args
-	}
-	var modelFlag, standaloneFlag bool
-	for _, line := range strings.Split(string(help), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
-			continue
-		}
-		switch strings.TrimSuffix(fields[0], ",") {
-		case "--model":
-			modelFlag = true
-		case "--standalone":
-			standaloneFlag = true
-		}
-	}
+	modelFlag, standaloneFlag := openCodeHelpFlag(help, "--model"), openCodeHelpFlag(help, "--standalone")
 	var prefix []string
 	var selectedModel bool
 	for _, arg := range args {

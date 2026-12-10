@@ -183,14 +183,17 @@ func TestContinueChat_OpenClaudeResolvesLocalKeyFromEncryptedSetting(t *testing.
 
 	c, _ := New(Options{Store: openTempStore(t)})
 	ctx := context.Background()
-	if _, err := c.SaveLocalHost(ctx, LocalHost{ID: "fixture", Name: "Fixture", Endpoint: "https://llm.example", IsDefault: true, APIKey: "db-secret"}); err != nil {
+	// Plaintext loopback uses the direct route. The installed-CLI TLS
+	// regression checks that HTTPS delivers the saved key via the bridge.
+	const endpoint = "http://127.0.0.1:12345"
+	if _, err := c.SaveLocalHost(ctx, LocalHost{ID: "fixture", Name: "Fixture", Endpoint: endpoint, IsDefault: true, APIKey: "db-secret"}); err != nil {
 		t.Fatal(err)
 	}
 	chat, err := c.CreateChat(ctx, CreateChatRequest{
 		Title:    "local",
 		CLIAgent: "openclaude",
 		Settings: ChatSettings{Local: &ChatLocalEndpoint{
-			Endpoint: "https://llm.example", Model: "qwen3",
+			Endpoint: endpoint, Model: "qwen3",
 		}},
 	})
 	if err != nil {

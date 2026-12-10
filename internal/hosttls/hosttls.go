@@ -159,7 +159,7 @@ func clientWithIssuers(endpoint, certificate string, timeout time.Duration, fetc
 	trusted := normal.Clone()
 	verify := func(ctx context.Context, state tls.ConnectionState) error {
 		if pin != nil && (len(state.PeerCertificates) == 0 || !bytes.Equal(state.PeerCertificates[0].Raw, pin.Raw)) {
-			return errors.New("trusted host certificate changed; review the new certificate")
+			return &tls.CertificateVerificationError{UnverifiedCertificates: state.PeerCertificates, Err: errors.New("trusted host certificate changed; review the new certificate")}
 		}
 		if err := verifyServerChain(ctx, state.PeerCertificates, u.Hostname(), roots, fetch); err != nil {
 			return &tls.CertificateVerificationError{UnverifiedCertificates: state.PeerCertificates, Err: err}

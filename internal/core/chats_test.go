@@ -138,6 +138,10 @@ func TestListRecentConversationMessagesReturnsTailWithoutInternalMessages(t *tes
 	if messages[18].Meta["interrupted"] != true || messages[19].Role != "command" {
 		t.Fatal("partial reply metadata or command output lost")
 	}
+	older, err := c.ListConversationMessagesBefore(ctx, chat.ID, messages[0].ID, 20)
+	if err != nil || len(older) != 5 || older[0].ID != ids[0] || older[4].ID != ids[4] {
+		t.Fatalf("older visible transcript: %+v, %v", older, err)
+	}
 	// The existing API still returns the first messages when given a limit.
 	first, err := c.ListMessages(ctx, chat.ID, 1)
 	if err != nil || len(first) != 1 || first[0].ID != ids[0] {
@@ -151,6 +155,26 @@ func TestListRecentConversationMessagesReturnsTailWithoutInternalMessages(t *tes
 	missing, err := c.ListRecentConversationMessages(ctx, "missing", 20)
 	if err != nil || len(missing) != 0 {
 		t.Fatalf("empty history: %+v, %v", missing, err)
+	}
+}
+
+func TestLatestNativeChatIsNotHiddenByOtherWorkspaces(t *testing.T) {
+	c := newMemCore(t)
+	ctx := context.Background()
+	workspace := t.TempDir()
+	chat, err := c.CreateChat(ctx, CreateChatRequest{ID: "fixture-chat", Title: "Resume here", CLIAgent: "praimate-cli", WorkspacePath: workspace})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.store.DB().ExecContext(ctx, `WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<1001)
+		INSERT INTO chats(id,title,cli_agent,workspace_path,created_at,updated_at)
+		SELECT 'fixture-other-'||n,'Other workspace','praimate-cli',?,? ,? FROM seq`, t.TempDir(), "2099-01-01T00:00:00Z", "2099-01-01T00:00:00Z")
+	if err != nil {
+		t.Fatal(err)
+	}
+	latest, err := c.LatestNativeChat(ctx, workspace)
+	if err != nil || latest.ID != chat.ID {
+		t.Fatalf("latest native chat in this workspace: %+v, %v", latest, err)
 	}
 }
 

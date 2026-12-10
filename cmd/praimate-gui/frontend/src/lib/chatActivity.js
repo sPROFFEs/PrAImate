@@ -12,14 +12,14 @@ export function applyChatStreamEvent(stream, event) {
   else if (event.type === 'tool_end') {
     const index = next.activity.findIndex(item => item.type === 'tool' && !item.done && (event.id ? item.id === event.id : true))
     if (index >= 0) next.activity[index] = { ...next.activity[index], done: true, ok: event.ok !== false }
-  } else if (['step_start', 'step_finish', 'context_compacted', 'context_recovery', 'error', 'retry', 'status'].includes(event.type)) {
+  } else if (['step_start', 'step_finish', 'context_compacted', 'context_recovery', 'loop_guard', 'error', 'retry', 'status'].includes(event.type)) {
     next.activity.push({ type: event.type, detail: event.detail, ok: event.type !== 'error' && event.ok !== false })
   }
   return next
 }
 
 export function activityName(item) {
-  return ({ reasoning: 'thought', step_start: 'step', step_finish: 'step done', retry: 'retry', status: 'status', context_compacted: 'context compacted', context_recovery: 'context recovery', error: 'error' })[item.type] || item.tool || item.type || 'tool'
+  return ({ reasoning: 'thought', step_start: 'step', step_finish: 'step done', retry: 'retry', status: 'status', context_compacted: 'context compacted', context_recovery: 'context recovery', loop_guard: 'tool loop stopped', error: 'error' })[item.type] || item.tool || item.type || 'tool'
 }
 
 export function activityStatus(item) {

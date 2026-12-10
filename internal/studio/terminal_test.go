@@ -6,9 +6,11 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/sPROFFEs/PrAImate/internal/core"
+	"github.com/sPROFFEs/PrAImate/internal/ollama"
 )
 
 func terminalExecutables(t *testing.T) string {
@@ -158,4 +160,51 @@ func TestTerminalResolvesManagedPraimateCodeOutsidePATH(t *testing.T) {
 		t.Fatalf("managed binary: %q %v", resolved, err)
 	}
 	_ = s
+}
+
+func TestOpenCodeTerminalReceivesSelectedLocalRouteOnly(t *testing.T) {
+	terminalExecutables(t)
+	s, _ := fixture(t)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("OPENCODE_CONFIG_CONTENT", "")
+	s.session.CLI = "opencode"
+	s.session.Model = "praimate_fixture/model"
+	ctx := context.Background()
+	for _, host := range []core.LocalHost{{ID: "fixture", Endpoint: "http://127.0.0.1:12345", APIKey: "fixture-key"}, {ID: "different", Endpoint: "http://127.0.0.1:12346", APIKey: "different-key"}} {
+		if _, err := s.core.SaveLocalHost(ctx, host); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ollama.ApplyOpenCodeModels("praimate_"+host.ID, host.ID, ollama.Settings{Endpoint: host.Endpoint}, []string{"model"}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plan, err := s.prepareTerminal([]byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := ollama.OpenCodeAPIKeyEnv("praimate_fixture")
+	if plan.Env[key] != "fixture-key" || plan.Env[ollama.OpenCodeAPIKeyEnv("praimate_different")] != "" || !strings.Contains(plan.Env["OPENCODE_CONFIG_CONTENT"], "{env:"+key+"}") {
+		t.Fatal("terminal must receive just the selected provider key and reference")
+	}
+	if _, err := os.Stat(filepath.Join(s.session.Workspace, "opencode.json")); !os.IsNotExist(err) {
+		t.Fatal("terminal launch modified the workspace configuration")
+	}
+	rpcOK(t, s, "terminals.closed", map[string]string{"usageId": plan.UsageID})
+}
+
+func TestOpenClaudeTerminalUsesSelectedHTTPSRoute(t *testing.T) {
+	terminalExecutables(t)
+	s, _ := fixture(t)
+	s.session.CLI = "openclaude"
+	s.session.LocalEndpoint = "https://fixture.test/api/v1"
+	s.session.LocalModel = "fixture"
+	plan, err := s.prepareTerminal([]byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(plan.Env["OPENAI_BASE_URL"], "http://127.0.0.1:") ||
+		!strings.HasSuffix(plan.Env["OPENAI_BASE_URL"], "/api/v1") || plan.Env["OPENAI_MODEL"] != "fixture" {
+		t.Fatal("terminal did not receive the selected OpenClaude HTTPS route")
+	}
+	rpcOK(t, s, "terminals.closed", map[string]string{"usageId": plan.UsageID})
 }

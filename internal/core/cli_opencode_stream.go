@@ -62,8 +62,15 @@ func (a *execAdapter) runOpenCodeJSON(ctx context.Context, message, cwd, session
 	defer cleanup()
 	processCtx, stopProcess := context.WithCancel(ctx)
 	defer stopProcess()
-	cmd := exec.CommandContext(processCtx, path, args...)
-	hideConsole(cmd)
+	if openCodeRequiresPrivateServer(env) {
+		if openCodeHelpFlag(openCodeHelp(processCtx, path, cwd), "--standalone") {
+			args = append(args, "--standalone")
+		}
+	}
+	cmd, err := openCodeProcessCommand(processCtx, path, args)
+	if err != nil {
+		return nil, fmt.Errorf("%s stream: %w", a.name, err)
+	}
 	cmd.Stdin = strings.NewReader(message)
 	if cwd != "" {
 		cmd.Dir = cwd
@@ -118,6 +125,18 @@ func (a *execAdapter) runOpenCodeJSON(ctx context.Context, message, cwd, session
 		return reply, errors.New(msg)
 	}
 	return reply, nil
+}
+
+func openCodeRequiresPrivateServer(env map[string]string) bool {
+	if env["OPENAI_API_KEY"] != "" || env["OPENAI_BASE_URL"] != "" {
+		return true
+	}
+	for name, value := range env {
+		if strings.HasPrefix(name, "PRAIMATE_LLM_") && value != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func openCodeModeArgs(tools string) []string {

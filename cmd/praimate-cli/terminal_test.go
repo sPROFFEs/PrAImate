@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -161,5 +162,12 @@ func TestNativeTerminalCancellationDoesNotStealNextInput(t *testing.T) {
 	b := make([]byte, 1)
 	if n, err := next.Read(b); err != nil || n != 1 || b[0] != 'x' {
 		t.Fatalf("next prompt lost input: %q %v", b, err)
+	}
+}
+
+func TestSelectorSearchMatchesHostAndModel(t *testing.T) {
+	options := []string{"Workstation · qwen", "Server · qwen", "Server · llama"}
+	if got := selectorMatches(options, "QWEN server"); !reflect.DeepEqual(got, []int{1}) {
+		t.Fatalf("matching options = %v", got)
 	}
 }

@@ -63,18 +63,24 @@ func nativeTextTokens(s string) int {
 	return tokens
 }
 
+const nativeMessagePrimingTokens = 16
+
 func nativeMessageTokens(messages []nativeMessage) int {
-	n := 16 // template/reply priming
-	for _, m := range messages {
-		n += 12 + nativeTextTokens(m.Role) + nativeTextTokens(m.Content) + nativeTextTokens(m.Reasoning) + nativeTextTokens(m.ToolCallID)
-		for _, call := range m.ToolCalls {
-			n += 12 + nativeTextTokens(call.ID) + nativeTextTokens(call.Function.Name) + nativeTextTokens(call.Function.Arguments)
-		}
-		for _, img := range m.Images {
-			// Vision encoders vary. Reserve at least 1024 tokens, or one per
-			// 32px patch; provider usage calibrates this alongside text.
-			n += max(1024, ((img.Width+31)/32)*((img.Height+31)/32))
-		}
+	n := nativeMessagePrimingTokens
+	for _, message := range messages {
+		n += nativeMessageCost(message)
+	}
+	return n
+}
+
+func nativeMessageCost(m nativeMessage) int {
+	n := 12 + nativeTextTokens(m.Role) + nativeTextTokens(m.Content) + nativeTextTokens(m.Reasoning) + nativeTextTokens(m.ToolCallID)
+	for _, call := range m.ToolCalls {
+		n += 12 + nativeTextTokens(call.ID) + nativeTextTokens(call.Function.Name) + nativeTextTokens(call.Function.Arguments)
+	}
+	for _, img := range m.Images {
+		// Provider usage calibrates this estimate for each vision encoder.
+		n += max(1024, ((img.Width+31)/32)*((img.Height+31)/32))
 	}
 	return n
 }
@@ -168,7 +174,23 @@ func (c *Core) NativeContext(ctx context.Context, chatID string) (*NativeContext
 	if err != nil {
 		return nil, err
 	}
-	var session nativeSession
+	status, err := c.NativeStoredContext(ctx, chat)
+	if err != nil {
+		return nil, err
+	}
+	var previous NativeContextStatus
+	if status != nil {
+		previous = *status
+	}
+	budget := nativeContextBudget(*route, previous)
+	return &budget, nil
+}
+
+// NativeStoredContext reads the last known budget without contacting the model.
+func (c *Core) NativeStoredContext(ctx context.Context, chat *Chat) (*NativeContextStatus, error) {
+	var session struct {
+		Context NativeContextStatus `json:"context"`
+	}
 	if nativeIDPattern.MatchString(chat.SessionID) {
 		raw, err := c.GetSetting(ctx, ScopeCLI, "native.session."+chat.SessionID)
 		if err != nil {
@@ -180,6 +202,8 @@ func (c *Core) NativeContext(ctx context.Context, chatID string) (*NativeContext
 			}
 		}
 	}
-	status := nativeContextBudget(*route, session.Context)
-	return &status, nil
+	if session.Context.Window == 0 {
+		return nil, nil
+	}
+	return &session.Context, nil
 }

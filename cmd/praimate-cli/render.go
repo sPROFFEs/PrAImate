@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -17,10 +18,13 @@ type textRenderer struct {
 	maybeHead string
 	table     [][]string
 	inCode    bool
+	preview   bool
+	previewed bool
+	lastPaint time.Time
 }
 
 func newTextRenderer(out io.Writer, color bool, width int) *textRenderer {
-	if width < 40 {
+	if width <= 0 {
 		width = 80
 	}
 	return &textRenderer{out: out, color: color, width: width}
@@ -29,15 +33,24 @@ func newTextRenderer(out io.Writer, color bool, width int) *textRenderer {
 func (r *textRenderer) WriteChunk(chunk string) {
 	for _, char := range cleanTerminalText(chunk) {
 		if char == '\n' {
+			r.clearPreview()
 			r.renderLine(strings.TrimSuffix(r.line.String(), "\r"))
 			r.line.Reset()
 		} else {
 			r.line.WriteRune(char)
 		}
 	}
+	if r.preview && r.line.Len() > 0 && (!r.previewed || time.Since(r.lastPaint) >= 45*time.Millisecond) {
+		// Keep the provisional line within one row so clearing it never erases
+		// committed scrollback. Reserve two columns per rune for wide glyphs.
+		text := strings.ReplaceAll(r.line.String(), "\t", " ")
+		fmt.Fprint(r.out, "\r\x1b[2K", truncateRunes(text, max(1, (r.width-2)/2)))
+		r.previewed, r.lastPaint = true, time.Now()
+	}
 }
 
 func (r *textRenderer) Flush() {
+	r.clearPreview()
 	if r.line.Len() > 0 {
 		r.renderLine(r.line.String())
 		r.line.Reset()
@@ -47,6 +60,13 @@ func (r *textRenderer) Flush() {
 		r.maybeHead = ""
 	}
 	r.flushTable()
+}
+
+func (r *textRenderer) clearPreview() {
+	if r.previewed {
+		fmt.Fprint(r.out, "\r\x1b[2K")
+		r.previewed = false
+	}
 }
 
 func (r *textRenderer) renderLine(line string) {

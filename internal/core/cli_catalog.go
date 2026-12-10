@@ -222,15 +222,17 @@ func listCLIModelsUncached(parent context.Context, cli string) ([]string, error)
 		// Probe opencode CLI models if available
 		if bin, err := cliCatalogueBinary(cli); err == nil {
 			ctx, cancel := context.WithTimeout(parent, 8*time.Second)
-			cmd := exec.CommandContext(ctx, bin, "models")
-			hideConsole(cmd)
-			if outBytes, err := cmd.Output(); err == nil {
-				for _, model := range parseCLIModelIDs(outBytes, true) {
-					add(model)
+			cmd, err := openCodeProcessCommand(ctx, bin, []string{"models"})
+			if err == nil {
+				var raw []byte
+				raw, err = cmd.Output()
+				if err == nil {
+					for _, model := range parseCLIModelIDs(raw, true) {
+						add(model)
+					}
 				}
-			} else {
-				discoveryErr = err
 			}
+			discoveryErr = err
 			cancel()
 		} else {
 			discoveryErr = err

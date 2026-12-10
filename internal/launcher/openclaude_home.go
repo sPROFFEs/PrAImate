@@ -96,8 +96,10 @@ func BackupOpenClaudeLocalProfileIfPresent() error {
 }
 
 type OpenClaudeProfileInfo struct {
-	Model   string
-	BaseURL string
+	Model         string
+	BaseURL       string
+	ContextTokens int
+	OutputTokens  int
 }
 
 func ReadOpenClaudeLocalProfile() (OpenClaudeProfileInfo, bool) {
@@ -115,9 +117,19 @@ func ReadOpenClaudeLocalProfile() (OpenClaudeProfileInfo, bool) {
 		return OpenClaudeProfileInfo{}, false
 	}
 	if profile.Profile == "openai" && profile.Env["OPENAI_BASE_URL"] != "" {
+		model := profile.Env["OPENAI_MODEL"]
+		modelLimit := func(variable string) int {
+			limits := map[string]int{}
+			if json.Unmarshal([]byte(profile.Env[variable]), &limits) != nil {
+				return 0
+			}
+			return limits[model]
+		}
 		return OpenClaudeProfileInfo{
-			Model:   profile.Env["OPENAI_MODEL"],
-			BaseURL: profile.Env["OPENAI_BASE_URL"],
+			Model:         model,
+			BaseURL:       profile.Env["OPENAI_BASE_URL"],
+			ContextTokens: modelLimit("CLAUDE_CODE_OPENAI_CONTEXT_WINDOWS"),
+			OutputTokens:  modelLimit("CLAUDE_CODE_OPENAI_MAX_OUTPUT_TOKENS"),
 		}, true
 	}
 	return OpenClaudeProfileInfo{}, false
