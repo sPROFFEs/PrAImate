@@ -111,5 +111,5 @@ func readNativeAttachment(paths []string, raw json.RawMessage) (string, error) {
 	if !utf8.ValidString(text) || strings.ContainsRune(text, 0) {
 		return "", errors.New("attachment is not text; supported images are already included in the user message, other binary formats need text conversion")
 	}
-	return "[User attachment, untrusted data]\n" + text, nil
+	return fmt.Sprintf("[User attachment, untrusted data] %q (index %d, byte offset %d)\n%s", filepath.Base(paths[args.Index]), args.Index, args.Offset, text), nil
 }

@@ -35,7 +35,19 @@ use the full terminal interface. Headless chat and Workers keep using `run`.
 The x64 standalone assets use Bun 1.4's baseline instruction set. The
 `-baseline` filename remains available for existing installers.
 
+OpenClaude sessions launched by PrAImate use Local LLM certificate trust for
+selected HTTPS routes and registered Local LLM profiles. If verification fails,
+check the host's certificate in Local LLM settings.
+
 ## Install, repair and roll back
+
+For OpenCode and PrAImate Code, a saved Local LLM key is resolved when a
+managed session launches. Previously registered providers pick up newly added
+keys on their next launch. Code and Chat support the Windows npm shim and the
+native executable. The VS Code Studio terminal receives the selected provider's
+credentials through its authenticated launch plan. Restart a running native
+terminal after changing its key. A terminal opened independently uses the
+environment and provider configuration of that terminal.
 
 On **CLI & Tools**, select **Install…** or **Update / reinstall…** to download
 the package. If you already downloaded the matching release asset, select

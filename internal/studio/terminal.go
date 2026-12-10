@@ -66,6 +66,32 @@ func (s *Server) prepareTerminal(body []byte) (*terminalPlan, error) {
 	if cli == config.CLI {
 		model = config.Model
 	}
+	terminalEnv := map[string]string{"PATH": os.Getenv("PATH")}
+	if cli == "opencode" || cli == "praimate-code" || cli == "openclaude" {
+		var local *core.ChatLocalEndpoint
+		if cli == config.CLI && config.LocalEndpoint != "" {
+			local = &core.ChatLocalEndpoint{Endpoint: config.LocalEndpoint, Model: config.LocalModel}
+		}
+		request := core.ExecutionRequest{
+			Surface: core.SurfaceTerminal, CLI: cli, Cwd: config.Workspace, Model: model, Local: local,
+		}
+		var cfg *core.EffectiveExecutionConfig
+		if cli == "openclaude" {
+			cfg, err = s.core.ResolveExecutionConfig(s.ctx, request)
+			if err == nil {
+				err = s.core.PrepareExecution(s.ctx, cfg)
+			}
+		} else {
+			cfg, err = s.core.PrepareOpenCodeTerminal(s.ctx, request)
+		}
+		if err != nil {
+			return nil, err
+		}
+		model = cfg.Model
+		for key, value := range cfg.Env {
+			terminalEnv[key] = value
+		}
+	}
 	_, args, err := core.InteractiveCLICommand(cli, model)
 	if err != nil {
 		return nil, err
@@ -92,9 +118,9 @@ func (s *Server) prepareTerminal(body []byte) (*terminalPlan, error) {
 		}
 		args = []string{"--chat", chat.ID}
 	}
-	// Export only PATH, not Desktop's credential-bearing environment. This lets
-	// installed CLI wrappers find node/bun and other managed runtime tools.
-	plan := &terminalPlan{CLI: cli, Command: command, Args: args, Cwd: config.Workspace, Env: map[string]string{"PATH": os.Getenv("PATH")}}
+	// PATH helps installed wrappers find node/bun. Local-model credentials above
+	// are resolved for this launch rather than copied from Desktop's environment.
+	plan := &terminalPlan{CLI: cli, Command: command, Args: args, Cwd: config.Workspace, Env: terminalEnv}
 	usage, err := s.core.BeginTerminalUsage(s.ctx, cli, model, plan.Env)
 	if err != nil {
 		return nil, fmt.Errorf("prepare terminal usage: %w", err)

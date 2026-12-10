@@ -41,7 +41,8 @@ func main() {
 }
 
 func run(ctx context.Context, args []string) error {
-	if len(args) > 0 && args[0] == "run" {
+	doctor := len(args) > 0 && args[0] == "doctor"
+	if len(args) > 0 && (args[0] == "run" || doctor) {
 		args = args[1:]
 	}
 	var o options
@@ -66,8 +67,12 @@ func run(ctx context.Context, args []string) error {
 	fs.BoolVar(&o.passwordStdin, "db-password-stdin", false, "Read database password from the first stdin line")
 	fs.BoolVar(&o.repoMap, "repomap", false, "Include ambient repository map in chat context")
 	fs.BoolVar(&o.version, "version", false, "Print version")
+	jsonDoctor := false
+	if doctor {
+		fs.BoolVar(&jsonDoctor, "json", false, "Print one JSON diagnostic result")
+	}
 	fs.Usage = func() {
-		fmt.Fprintln(fs.Output(), "PrAImate native CLI — shared core runtime\nUsage: praimate-cli [run] [flags] [prompt]\nKeys come from the core vault or OPENAI_API_KEY.\nInteractive: /help, /status, /context, /attach PATH, /model [ID], /tools [LEVEL], /sessions, /compact, /exit\nTab completes commands and arguments; /model, /tools and /sessions offer selectors.")
+		fmt.Fprintln(fs.Output(), "PrAImate native CLI — shared core runtime\nUsage: praimate-cli [run] [flags] [prompt]\n       praimate-cli doctor [--endpoint URL] [--model ID] [--json]\nKeys come from the core vault or OPENAI_API_KEY.\nInteractive: /help, /status, /context, /attach PATH, /model [ID], /tools [LEVEL], /sessions, /compact, /exit\nTab completes commands and arguments; /model, /tools and /sessions offer selectors.")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -126,6 +131,10 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	defer closeCore()
+	ctx = core.WithNativeAPIKey(ctx, o.endpoint, os.Getenv("OPENAI_API_KEY"))
+	if doctor {
+		return printDiagnostic(ctx, c, o, jsonDoctor || o.format == "json")
+	}
 	var editor *terminalEditor
 	if interactive {
 		restoreConsole, err := enableConsole()
@@ -140,7 +149,6 @@ func run(ctx context.Context, args []string) error {
 	if _, err := c.SeedBuiltins(ctx); err != nil {
 		return err
 	}
-	ctx = core.WithNativeAPIKey(ctx, o.endpoint, os.Getenv("OPENAI_API_KEY"))
 	var cancelMu sync.Mutex
 	var cancelTurn context.CancelFunc
 	setTurnCancel := func(cancel context.CancelFunc) { cancelMu.Lock(); cancelTurn = cancel; cancelMu.Unlock() }
@@ -177,20 +185,11 @@ func run(ctx context.Context, args []string) error {
 	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
 	var chat *core.Chat
 	if o.resume {
-		chats, e := c.ListChats(ctx, 1000)
-		if e != nil {
-			return e
+		latest, err := c.LatestNativeChat(ctx, o.cwd)
+		if err != nil {
+			return err
 		}
-		for _, candidate := range chats {
-			root, _ := filepath.EvalSymlinks(candidate.WorkspacePath)
-			if candidate.CLIAgent == "praimate-cli" && root == o.cwd {
-				o.chat = candidate.ID
-				break
-			}
-		}
-		if o.chat == "" {
-			return errors.New("no native chat found in this workspace")
-		}
+		o.chat = latest.ID
 	}
 	if o.chat != "" {
 		chat, err = c.GetChat(ctx, o.chat)
@@ -290,7 +289,8 @@ func run(ctx context.Context, args []string) error {
 			width = columns
 		}
 	}
-	colored := interactive && term.IsTerminal(int(os.Stdout.Fd())) && os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb"
+	terminalOutput := interactive && term.IsTerminal(int(os.Stdout.Fd()))
+	colored := terminalOutput && os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb"
 	view := sessionView{out: os.Stderr, color: colored, width: width}
 	renderer := newTextRenderer(os.Stdout, colored, width)
 	var renderedText, thinking, reasoningOpen bool
@@ -320,7 +320,7 @@ func run(ctx context.Context, args []string) error {
 				fmt.Fprintln(statusOutput, "\n  ASSISTANT\n  ─────────")
 				renderedText = true
 			}
-			if interactive {
+			if terminalOutput {
 				renderer.WriteChunk(event.Text)
 			} else {
 				fmt.Fprint(output, event.Text)
@@ -358,15 +358,13 @@ func run(ctx context.Context, args []string) error {
 			view.toolResult(event, elapsed)
 		case "context_compacted", "context_recovery":
 			fmt.Fprintf(statusOutput, "  CONTEXT  %s\n", event.Detail)
+		case "loop_guard":
+			fmt.Fprintf(statusOutput, "  PROGRESS  %s\n", event.Detail)
 		case "retry":
 			fmt.Fprintf(statusOutput, "  RETRY  %s\n", event.Detail)
 		case "usage":
 			if interactive {
-				raw, _ := json.Marshal(event.Raw)
-				var status core.NativeContextStatus
-				if json.Unmarshal(raw, &status) == nil {
-					lastUsage = status.LastUsage
-				}
+				lastUsage = event.Usage
 			} else {
 				fmt.Fprintf(statusOutput, "  USAGE  %s\n", event.Detail)
 			}
@@ -439,11 +437,17 @@ func run(ctx context.Context, args []string) error {
 		renderedText, thinking, reasoningOpen, toolCount = false, false, false, 0
 		lastUsage = nil
 		clear(toolStarted)
+		if terminalOutput {
+			if columns, _, err := term.GetSize(int(os.Stdout.Fd())); err == nil {
+				view.width, width = columns, columns
+			}
+		}
 		renderer = newTextRenderer(os.Stdout, colored, width)
+		renderer.preview = terminalOutput && os.Getenv("TERM") != "dumb"
 		eventMu.Unlock()
 		start := time.Now()
 		if interactive {
-			fmt.Fprintf(statusOutput, "\n  WORKING  %d attachment(s) · Ctrl+C to cancel\n", len(files))
+			fmt.Fprintf(statusOutput, "\n  Waiting for model · %d attachment(s) · Ctrl+C to cancel\n", len(files))
 		}
 		_, e := c.ContinueChatStream(turnCtx, chat.ID, message, chat.WorkspacePath, system, files, emit)
 		if e == nil {
@@ -504,10 +508,15 @@ func run(ctx context.Context, args []string) error {
 			return err
 		}
 		if current, err := c.GetChat(ctx, chat.ID); err == nil {
-			status, _ := c.NativeContext(ctx, chat.ID)
+			status, _ := c.NativeStoredContext(ctx, current)
 			model, level := current.Settings.Model, current.Settings.Tools
 			if status != nil {
-				model = status.Model
+				_, assignedModel, _ := strings.Cut(model, "::")
+				if status.Model == model || status.Model == assignedModel || model == "" {
+					model = status.Model
+				} else {
+					status = nil
+				}
 			}
 			if !current.Settings.ToolsConfigured && current.AgentID != "" {
 				level = "agent permissions"
@@ -518,6 +527,7 @@ func run(ctx context.Context, args []string) error {
 		if len(pending) > 0 {
 			label = fmt.Sprintf("praimate [%d attached]> ", len(pending))
 		}
+		editor.draftScope = chat.ID
 		line, pasted, e := editor.read(ctx, label, false)
 		if e != nil {
 			if errors.Is(e, errInputCanceled) {
@@ -599,6 +609,16 @@ func run(ctx context.Context, args []string) error {
 					if commandErr == nil {
 						selected := -1
 						assignments, _ := c.NativeModelAssignments(ctx)
+						labels := append([]string(nil), models...)
+						hostNames := make(map[string]string, len(assignments))
+						for _, assignment := range assignments {
+							hostNames[assignment.HostID] = assignment.HostName
+						}
+						for i, model := range models {
+							if host, id, ok := strings.Cut(model, "::"); ok && hostNames[host] != "" {
+								labels[i] = hostNames[host] + " · " + id
+							}
+						}
 						for i, model := range models {
 							if model == chat.Settings.Model {
 								selected = i
@@ -613,7 +633,7 @@ func run(ctx context.Context, args []string) error {
 								}
 							}
 						}
-						selected, commandErr = editor.choose(ctx, "Models", models, selected)
+						selected, commandErr = editor.choose(ctx, "Models", labels, selected)
 						if commandErr == nil && selected >= 0 {
 							commandErr = command(ctx, c, chat.ID, "/model "+models[selected], statusOutput)
 							if commandErr == nil {
@@ -644,9 +664,24 @@ func run(ctx context.Context, args []string) error {
 				} else {
 					commandErr = command(ctx, c, chat.ID, line, statusOutput)
 				}
+			case "/history":
+				commandErr = view.olderHistory(ctx, c, chat.ID)
+			case "/diff":
+				if arg == "files" || arg == "files staged" {
+					commandErr = reviewDiff(ctx, editor, chat.WorkspacePath, arg == "files staged", output)
+				} else {
+					commandErr = command(ctx, c, chat.ID, line, statusOutput)
+				}
 			case "/sessions":
 				var chats []core.Chat
-				chats, commandErr = c.ListChats(ctx, 1000)
+				var workspace string
+				if arg == "here" {
+					workspace = chat.WorkspacePath
+				} else if arg != "" && arg != "all" {
+					commandErr = fmt.Errorf("usage: /sessions [here|all]")
+					break
+				}
+				chats, commandErr = c.ListNativeChats(ctx, workspace, 0)
 				if commandErr == nil {
 					var sessions []core.Chat
 					var labels []string
@@ -659,7 +694,7 @@ func run(ctx context.Context, args []string) error {
 							selected = len(sessions)
 						}
 						sessions = append(sessions, candidate)
-						labels = append(labels, candidate.Title+" · "+candidate.ID+" · "+candidate.WorkspacePath)
+						labels = append(labels, candidate.Title+" · "+candidate.UpdatedAt.Local().Format("Jan 02 15:04")+" · "+candidate.WorkspacePath+" · "+candidate.ID)
 					}
 					var choice int
 					choice, commandErr = editor.choose(ctx, "Native chats", labels, selected)

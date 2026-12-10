@@ -160,8 +160,16 @@ func (a *execAdapter) Available(ctx context.Context) error {
 	if len(args) == 0 {
 		args = []string{"--version"}
 	}
-	probe := exec.CommandContext(ctx, path, args...)
-	hideConsole(probe)
+	var probe *exec.Cmd
+	if isOpenCodeLikeAdapter(a.name) {
+		probe, err = openCodeProcessCommand(ctx, path, args)
+		if err != nil {
+			return err
+		}
+	} else {
+		probe = exec.CommandContext(ctx, path, args...)
+		hideConsole(probe)
+	}
 	if err := probe.Run(); err != nil {
 		return fmt.Errorf("%s %s failed: %w", a.bin, strings.Join(args, " "), err)
 	}

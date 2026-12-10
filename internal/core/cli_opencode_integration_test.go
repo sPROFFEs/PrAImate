@@ -25,21 +25,22 @@ func TestOpenCodeInstalledLocalBudget(t *testing.T) {
 			if bin == "" {
 				t.Skipf("set %s to test the installed runtime", target.env)
 			}
-			for _, route := range []string{"direct", "saved"} {
-				t.Run(route, func(t *testing.T) { testOpenCodeLocalBudget(t, target.cli, bin, route == "saved") })
+			for _, route := range []string{"direct", "saved", "saved-auth-v1", "saved-auth-v2"} {
+				t.Run(route, func(t *testing.T) { testOpenCodeLocalBudget(t, target.cli, bin, route) })
 			}
 		})
 	}
 }
 
-func testOpenCodeLocalBudget(t *testing.T, cli, bin string, saved bool) {
+func testOpenCodeLocalBudget(t *testing.T, cli, bin, route string) {
 	t.Helper()
 	root := t.TempDir()
 	isolateOpenCodeFixture(t, root)
 	c := nativeTestCore(t)
 	c.nativeLimits.http = nil
 	const model = "qwen3.8-vLLM"
-	var bounded, tooLarge atomic.Int32
+	var bounded, tooLarge, unauthorized atomic.Int32
+	requiresAuth := strings.HasPrefix(route, "saved-auth")
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/models" {
 			fmt.Fprint(w, `{"data":[{"id":"qwen3.8-vLLM","max_model_len":65536}]}`)
@@ -47,6 +48,11 @@ func testOpenCodeLocalBudget(t *testing.T, cli, bin string, saved bool) {
 		}
 		if r.URL.Path != "/v1/chat/completions" {
 			http.NotFound(w, r)
+			return
+		}
+		if requiresAuth && r.Header.Get("Authorization") != "Bearer fixture-key" {
+			unauthorized.Add(1)
+			http.Error(w, "fixture unauthorized", http.StatusUnauthorized)
 			return
 		}
 		var body struct {
@@ -76,9 +82,27 @@ func testOpenCodeLocalBudget(t *testing.T, cli, bin string, saved bool) {
 	defer backend.Close()
 	local := &ChatLocalEndpoint{Endpoint: backend.URL, Model: model}
 	request := ExecutionRequest{Surface: SurfaceChat, CLI: cli, Cwd: root, Local: local}
-	if saved {
-		if _, err := ollama.ApplyOpenCodeModels("praimate_local", "Local fixture", ollama.Settings{Endpoint: backend.URL}, []string{model}, true); err != nil {
+	if route != "direct" {
+		if route == "saved-auth-v2" {
+			if cli == "opencode" {
+				version := exec.Command(bin, "--version")
+				raw, err := version.Output()
+				fields := strings.Fields(string(raw))
+				if err != nil || len(fields) == 0 || !strings.HasPrefix(strings.TrimPrefix(fields[len(fields)-1], "v"), "2.") {
+					t.Skip("requires an OpenCode 2.x binary")
+				}
+			}
+			config := fmt.Sprintf(`{"providers":{"praimate_local":{"package":"aisdk:@ai-sdk/openai-compatible","settings":{"baseURL":%q},"models":{%q:{"name":%q}}}}}`, backend.URL+"/v1", model, model)
+			if err := os.WriteFile(filepath.Join(root, "opencode.jsonc"), []byte(config), 0600); err != nil {
+				t.Fatal(err)
+			}
+		} else if _, err := ollama.ApplyOpenCodeModels("praimate_local", "Local fixture", ollama.Settings{Endpoint: backend.URL}, []string{model}, true); err != nil {
 			t.Fatal(err)
+		}
+		if requiresAuth {
+			if _, err := c.SaveLocalHost(context.Background(), LocalHost{ID: "local", Endpoint: backend.URL, APIKey: "fixture-key"}); err != nil {
+				t.Fatal(err)
+			}
 		}
 		request.Local, request.Model = nil, "praimate_local/"+model
 	}
@@ -94,8 +118,8 @@ func testOpenCodeLocalBudget(t *testing.T, cli, bin string, saved bool) {
 	adapter := NewOpenCodeAdapter()
 	adapter.bin = bin
 	result, err := adapter.SingleShotStream(ctx, SingleShotOpts{Cwd: root, Model: cfg.Model, Message: "hola", Env: cfg.Env}, nil)
-	if err != nil || result == nil || !strings.Contains(result.Text, "local-budget-ok") || bounded.Load() == 0 || tooLarge.Load() != 0 {
-		t.Fatalf("reply=%+v bounded=%d oversized=%d err=%v", result, bounded.Load(), tooLarge.Load(), err)
+	if err != nil || result == nil || !strings.Contains(result.Text, "local-budget-ok") || bounded.Load() == 0 || tooLarge.Load() != 0 || unauthorized.Load() != 0 {
+		t.Fatalf("reply=%+v bounded=%d oversized=%d unauthorized=%d err=%v", result, bounded.Load(), tooLarge.Load(), unauthorized.Load(), err)
 	}
 }
 

@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -228,11 +229,57 @@ func (c *Core) GetChat(ctx context.Context, id string) (*Chat, error) {
 // ListChats returns DB-backed chats newest-first, up to limit. limit=0
 // returns everything.
 func (c *Core) ListChats(ctx context.Context, limit int) ([]Chat, error) {
+	return c.listChats(ctx, `SELECT `+chatColumns+` FROM chats`, nil, limit)
+}
+
+func (c *Core) ListNativeChats(ctx context.Context, workspace string, limit int) ([]Chat, error) {
+	q := `SELECT ` + chatColumns + ` FROM chats WHERE cli_agent = 'praimate-cli'`
+	var args []any
+	if workspace != "" {
+		q += ` AND workspace_path = ?`
+		args = append(args, workspace)
+	}
+	return c.listChats(ctx, q, args, limit)
+}
+
+// LatestNativeChat checks workspace aliases recorded by older versions before
+// loading the full row. Other projects cannot crowd it out of a global limit.
+func (c *Core) LatestNativeChat(ctx context.Context, workspace string) (*Chat, error) {
+	if c.store == nil {
+		return nil, errors.New("latest native chat: no store configured")
+	}
+	rows, err := c.store.DB().QueryContext(ctx, `SELECT id, COALESCE(workspace_path, '') FROM chats
+		WHERE cli_agent = 'praimate-cli' ORDER BY updated_at DESC, id DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, path string
+		if err := rows.Scan(&id, &path); err != nil {
+			return nil, err
+		}
+		if path != workspace && path != "" {
+			path, _ = filepath.EvalSymlinks(path)
+		}
+		if path == workspace {
+			if err := rows.Close(); err != nil {
+				return nil, err
+			}
+			return c.GetChat(ctx, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return nil, errors.New("no native chat found in this workspace")
+}
+
+func (c *Core) listChats(ctx context.Context, q string, args []any, limit int) ([]Chat, error) {
 	if c.store == nil {
 		return nil, errors.New("ListChats: no store configured")
 	}
-	q := chatSelectAll
-	args := []any{}
+	q += ` ORDER BY updated_at DESC, id DESC`
 	if limit > 0 {
 		q += ` LIMIT ?`
 		args = append(args, limit)
@@ -394,6 +441,10 @@ func (c *Core) ListMessages(ctx context.Context, chatID string, limit int) ([]Me
 // messages in chronological order. System instructions and internal tool payloads
 // are excluded before applying the limit, so they cannot hide recent dialogue.
 func (c *Core) ListRecentConversationMessages(ctx context.Context, chatID string, limit int) ([]Message, error) {
+	return c.ListConversationMessagesBefore(ctx, chatID, 0, limit)
+}
+
+func (c *Core) ListConversationMessagesBefore(ctx context.Context, chatID string, before int64, limit int) ([]Message, error) {
 	if c.store == nil {
 		return nil, errors.New("ListRecentConversationMessages: no store configured")
 	}
@@ -403,9 +454,9 @@ func (c *Core) ListRecentConversationMessages(ctx context.Context, chatID string
 	rows, err := c.store.DB().QueryContext(ctx, `
 		SELECT id, chat_id, ts, role, content, tokens, meta_json FROM (
 			SELECT id, chat_id, ts, role, content, tokens, meta_json
-			FROM messages WHERE chat_id = ? AND role IN ('user', 'assistant', 'command')
+			FROM messages WHERE chat_id = ? AND role IN ('user', 'assistant', 'command') AND (? = 0 OR id < ?)
 			ORDER BY id DESC LIMIT ?
-		) ORDER BY id`, chatID, limit)
+		) ORDER BY id`, chatID, before, before, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -427,7 +478,6 @@ const (
 	chatColumns = `id, title, agent_id, cli_agent, workspace_path,
 		created_at, updated_at, ended_at, exit_kind, settings_json, session_id`
 
-	chatSelectAll  = `SELECT ` + chatColumns + ` FROM chats ORDER BY updated_at DESC, id DESC`
 	chatSelectByID = `SELECT ` + chatColumns + ` FROM chats WHERE id = ?`
 )
 

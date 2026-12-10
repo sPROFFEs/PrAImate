@@ -40,6 +40,13 @@ agent, skills, local route, MCP selection, permissions and transcript. An
 endpoint change on a live model session requires a new chat, preventing silent
 transfer of its private context to another host.
 
+Run `praimate-cli doctor --endpoint URL --model ID --json` to check the model
+catalogue and the source of the context window. `doctor --chat ID` checks an
+existing chat's selected route. The diagnostic sends catalogue requests without
+generating a response or writing a chat. It reports whether a key is configured
+and gives a categorical result for authentication, certificate and timeout
+errors. The JSON result excludes keys and raw server error bodies.
+
 ## Context and output budgets
 
 Automatic context uses the loaded server window: Ollama `/api/ps`, LM Studio
@@ -184,7 +191,8 @@ larger inputs. Terminal control characters in model/tool output are filtered.
 Interactive commands: `/help`, `/status`, `/context [auto|WINDOW [OUTPUT]]`, `/models`, `/model [ID]`,
 `/tools [LEVEL]`, `/attach PATH`, `/attachments`, `/detach [N|all]`, `/mcp`, `/skills`,
 `/pin PATH`, `/pinned`, `/unpin PATH|N|all`, `/repomap [on|off|refresh]`,
-`/diff [--stat|--staged]`, `/export [PATH]`, `/sessions`, `/compact`, `/clear`, `/exit`.
+`/diff [--stat|staged]`, `/diff files [staged]`, `/export [PATH]`,
+`/sessions [here|all]`, `/history`, `/compact`, `/clear`, `/exit`.
 Use `! COMMAND` to run an explicit shell command through the core; Ctrl+C cancels
 that command while retaining the chat and partial output. Capture is limited
 during execution to 16 KiB; extra output is discarded with a notice. Commands run
@@ -194,26 +202,34 @@ first model response. Results are checkpointed once, so reopens/retries do not
 insert them again. Native commands cannot run concurrently with a model turn in
 the same chat. Without an argument, `/model`,
 `/tools` and `/detach` open a numbered selector; `/sessions` lets you switch
-native chats. Type `n`/`p` for another page or Enter to cancel. Switching chats
+native chats. `/sessions here` filters to the current workspace. Type to filter
+a selector, use the arrows or type a number to choose, and use `n`/`p` to page.
+`Ctrl+R` searches prompt history. `Ctrl+G` stashes the current draft or restores
+it on an empty prompt in the same chat. Switching chats
 clears queued attachments. Selecting a session, or reopening one interactively
 with `--chat`, `--session` or `--continue`, displays its last 20 conversation
 messages in chronological order, including saved attachments and partial-reply
-status. System instructions and internal tool payloads are not displayed.
+status. Use `/history` to page backwards through saved messages.
+System instructions and internal tool payloads are not displayed.
 This reads the saved transcript without running tools or making model requests;
 non-interactive text and JSONL output do not replay it.
-Responses render headings, lists, code blocks and
-tables in interactive terminals; non-interactive text and JSONL stay raw.
+Interactive terminals show partial model text while it streams and render
+headings, lists, code blocks and tables as lines complete. Non-interactive text
+and JSONL stay raw.
 `/clear` creates a new chat and retains
 the previous transcript. Automatic compaction removes older complete turns and
 trims large tool results before dropping complete tool exchanges, keeping bounded
-excerpts and the latest user request/images. It is lossy, not a semantic summary.
+excerpts and the latest user request/images. The encrypted checkpoint stores
+earlier tool evidence separately from the original user messages. Compaction is
+lossy, so inspect targeted ranges when you need more detail.
 Explicit `/compact` replaces old model history with excerpts and **drops old
 images**; attach them again if needed. Native
 checkpoints and renewable run leases live in the encrypted core database.
 Interrupted tool calls are not replayed automatically. Compaction receipts retain
 the original goal and recent corrections, workspace-relative file paths, command
-arguments, progress and explicit tool failures. Requested edits are not treated
-as confirmed modifications.
+arguments, excerpts from tool results and explicit tool failures.
+When tool batches repeatedly return the same results, PrAImate CLI asks the model
+to finish with the available evidence and disables tools for that final response.
 
 `/pin PATH` keeps a selected text file available across turns. The core reloads
 pinned content for every model request, including resumed Desktop and Studio

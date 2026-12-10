@@ -382,12 +382,9 @@ func (c *Core) PrepareExecution(ctx context.Context, cfg *EffectiveExecutionConf
 		return c.prepareNativeExecution(ctx, cfg)
 	}
 	if isOpenCodeLikeAdapter(cfg.CLI) {
-		if err := c.prepareOpenCodeLocalBudget(ctx, cfg); err != nil {
-			return fmt.Errorf("prepare local OpenCode model limits: %w", err)
+		if err := c.prepareOpenCodeLaunch(ctx, cfg); err != nil {
+			return err
 		}
-	}
-	if err := c.prepareCLIHostTLS(ctx, cfg); err != nil {
-		return fmt.Errorf("prepare host certificates: %w", err)
 	}
 	if cfg.Local != nil {
 		if cfg.CLI == "opencode" || cfg.CLI == "praimate-code" {
@@ -412,9 +409,16 @@ func (c *Core) PrepareExecution(ctx context.Context, cfg *EffectiveExecutionConf
 			if err := launcher.WriteOpenClaudeLocalProfile(ls, settings.APIKey); err != nil {
 				return fmt.Errorf("prepare local OpenClaude route: %w", err)
 			}
+			if err := c.prepareOpenClaudeHostTLS(ctx, cfg, settings); err != nil {
+				return fmt.Errorf("prepare local OpenClaude TLS: %w", err)
+			}
 		}
 	} else if cfg.CLI == "openclaude" {
-		if !launcher.IsOpenClaudeConfigured() {
+		if profile, ok := launcher.ReadOpenClaudeLocalProfile(); ok {
+			if err := c.prepareOpenClaudeProfileTLS(ctx, cfg, profile); err != nil {
+				return fmt.Errorf("prepare local OpenClaude profile TLS: %w", err)
+			}
+		} else {
 			_ = launcher.BackupOpenClaudeLocalProfileIfPresent()
 		}
 	}
@@ -619,6 +623,16 @@ func writeOpenCodeLocalRoute(cwd string, local ChatLocalEndpoint) error {
 		providers = map[string]any{}
 		cfg["provider"] = providers
 	}
+	providers["praimate-local"] = openCodeLocalProvider(local)
+	raw, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	return writeTextFile(path, raw)
+}
+
+func openCodeLocalProvider(local ChatLocalEndpoint) map[string]any {
 	baseURL := strings.TrimRight(ollama.NormalizeEndpoint(local.Endpoint), "/")
 	if !strings.HasSuffix(baseURL, "/v1") {
 		baseURL += "/v1"
@@ -634,7 +648,7 @@ func writeOpenCodeLocalRoute(cwd string, local ChatLocalEndpoint) error {
 	if len(limit) > 0 {
 		model["limit"] = limit
 	}
-	providers["praimate-local"] = map[string]any{
+	return map[string]any{
 		"npm":  "@ai-sdk/openai-compatible",
 		"name": "PrAImate local endpoint",
 		"options": map[string]any{
@@ -643,10 +657,4 @@ func writeOpenCodeLocalRoute(cwd string, local ChatLocalEndpoint) error {
 		},
 		"models": map[string]any{local.Model: model},
 	}
-	raw, err := json.MarshalIndent(cfg, "", "  ")
-	if err != nil {
-		return err
-	}
-	raw = append(raw, '\n')
-	return writeTextFile(path, raw)
 }

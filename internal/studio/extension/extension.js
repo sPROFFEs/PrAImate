@@ -522,6 +522,7 @@ class ChatView {
       const tool = this.current.tools.find(t => (event.id ? t.id === event.id : t.name === event.tool) && t.status === 'running');
       if (tool) tool.status = event.ok ? 'completed' : 'failed';
     } else if (event.type === 'context_compacted' || event.type === 'context_recovery') this.current.tools.push({name:'Context',detail:event.detail,status:'completed'});
+    else if (event.type === 'loop_guard') this.current.tools.push({name:'Tool loop stopped',detail:event.detail,status:'completed'});
     else if (event.type === 'error') this.current.content += '\n'+(event.text || event.detail || '');
     this.render();
   }

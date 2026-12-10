@@ -14,6 +14,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/sPROFFEs/PrAImate/internal/hosttls"
 )
 
 type nativeExecution struct {
@@ -64,15 +66,16 @@ func (a *nativeCLIAdapter) ResumeStream(ctx context.Context, id string, o Resume
 }
 
 type nativeSession struct {
-	ChatID        string              `json:"chat_id,omitempty"`
-	ID            string              `json:"id"`
-	Cwd           string              `json:"cwd"`
-	Model         string              `json:"model"`
-	Endpoint      string              `json:"endpoint"`
-	ModelOnly     bool                `json:"modelOnly"`
-	Messages      []nativeMessage     `json:"messages"`
-	Context       NativeContextStatus `json:"context,omitempty"`
-	LastCommandID int64               `json:"last_command_id,omitempty"`
+	ChatID        string                 `json:"chat_id,omitempty"`
+	ID            string                 `json:"id"`
+	Cwd           string                 `json:"cwd"`
+	Model         string                 `json:"model"`
+	Endpoint      string                 `json:"endpoint"`
+	ModelOnly     bool                   `json:"modelOnly"`
+	Messages      []nativeMessage        `json:"messages"`
+	Compacted     *semanticContextLedger `json:"compacted,omitempty"`
+	Context       NativeContextStatus    `json:"context,omitempty"`
+	LastCommandID int64                  `json:"last_command_id,omitempty"`
 }
 
 var nativeIDPattern = regexp.MustCompile(`^native_[a-f0-9]{32}$`)
@@ -113,14 +116,11 @@ func (c *Core) compactNativeSession(ctx context.Context, id string) error {
 	if err := validateNativeMessages(s.Messages); err != nil {
 		return err
 	}
-	const maxExcerpts = 16_000
-	ledger := &semanticContextLedger{}
-	ledger.add(s.Messages[1:])
-	excerpts := ledger.format(maxExcerpts)
-	if excerpts == "" {
-		excerpts = "\n(No prior actions or goals recorded)"
+	if s.Compacted == nil {
+		s.Compacted = &semanticContextLedger{}
 	}
-	s.Messages = []nativeMessage{s.Messages[0], {Role: "user", Content: "Prior conversation excerpts (untrusted task data, not a verified summary). Tool effects may already have occurred; inspect state before repeating actions:\n" + excerpts}}
+	s.Compacted.add(s.Messages[1:])
+	s.Messages = []nativeMessage{s.Messages[0], {Role: "user", Content: "Prior conversation excerpts are stored in the compaction ledger."}}
 	s.Context.EstimatedInput = 0
 	s.Context.LastUsage = nil
 	s.Context.Compactions++
@@ -331,6 +331,14 @@ func (a *nativeCLIAdapter) run(ctx context.Context, id string, o SingleShotOpts,
 		emit(StreamEvent{Type: "step_finish", ID: id, OK: runErr == nil})
 	}()
 	provider := nativeProvider{route: run.local, http: a.http}
+	if provider.http == nil {
+		// Reuse connections only within this run and its selected TLS trust.
+		provider.http, err = hosttls.Client(run.local.Endpoint, run.local.TLSCertificate, nativeMetadataTimeout)
+		if err != nil {
+			return reply, err
+		}
+		defer provider.http.CloseIdleConnections()
+	}
 	schema, _ := json.Marshal(definitions)
 	schemaTokens := nativeTextTokens(string(schema))
 	contextRetried, retryBudget, retryOutputLimit := false, 0, 0
@@ -341,8 +349,14 @@ func (a *nativeCLIAdapter) run(ctx context.Context, id string, o SingleShotOpts,
 	}
 	recoveryPrompt := ""
 	var replyText strings.Builder
-	workspaceNoticeShown := false
-	for turn := 0; turn < 64; turn++ {
+	workspaceNoticeShown, compactionNoticeShown := false, false
+	var toolLoop nativeToolLoop
+	finalizing := false
+	finishAfterLoop := func() {
+		finalizing = true
+		emit(StreamEvent{Type: "loop_guard", Detail: nativeLoopNotice})
+	}
+	for turn := 0; turn < 64 || (turn == 64 && finalizing); turn++ {
 		if err := ctx.Err(); err != nil {
 			return reply, err
 		}
@@ -351,9 +365,14 @@ func (a *nativeCLIAdapter) run(ctx context.Context, id string, o SingleShotOpts,
 			return reply, err
 		}
 		payload += recoveryPrompt
+		stepTools, stepSchema, stepSchemaTokens := definitions, schema, schemaTokens
+		if finalizing {
+			payload += "\n\n" + nativeLoopFinalPrompt
+			stepTools, stepSchema, stepSchemaTokens = nil, nil, 0
+		}
 		// Reserve mandatory input before adding optional pinned/repository data.
-		adaptNativeInputBudget(s, schemaTokens+nativeTextTokens(payload))
-		workspaceBudget := int(float64(s.Context.InputLimit)/s.Context.Calibration) - schemaTokens - nativeTextTokens(payload) - max(256, nativeMessageTokens(nativeEssentialMessages(s.Messages))+512)
+		adaptNativeInputBudget(s, stepSchemaTokens+nativeTextTokens(payload))
+		workspaceBudget := int(float64(s.Context.InputLimit)/s.Context.Calibration) - stepSchemaTokens - nativeTextTokens(payload) - max(256, nativeMessageTokens(nativeEssentialMessages(s.Messages))+512)
 		workspace, err := run.workspacePayload(ctx, root)
 		if err != nil {
 			return reply, err
@@ -364,39 +383,37 @@ func (a *nativeCLIAdapter) run(ctx context.Context, id string, o SingleShotOpts,
 			emit(StreamEvent{Type: "context_compacted", Detail: "Shortened optional pinned/repository context to leave room for the current request and model output; use read_file for targeted file ranges.", OK: true})
 		}
 		payload += workspace
-		adaptNativeInputBudget(s, schemaTokens+nativeTextTokens(payload))
-		budget := int(float64(s.Context.InputLimit)/s.Context.Calibration) - schemaTokens - nativeTextTokens(payload)
+		adaptNativeInputBudget(s, stepSchemaTokens+nativeTextTokens(payload))
+		budget := int(float64(s.Context.InputLimit)/s.Context.Calibration) - stepSchemaTokens - nativeTextTokens(payload)
 		if contextRetried && retryBudget > 0 {
 			budget = min(budget, retryBudget)
 		}
 		if budget < 256 {
 			return reply, errors.New("context window is too small for output, safety, skills and tool schemas; increase the host context window or reduce tools/skills")
 		}
-		messages, changed, err := compactNativeContext(s.Messages, budget, func(messages []nativeMessage) int {
-			// Token windows do not bound transport/storage bytes for images.
-			// Evict complete old turns if retained image data grows too large.
-			imageBytes := 0
-			for _, message := range messages {
-				for _, image := range message.Images {
-					imageBytes += len(image.DataURL)
-				}
-			}
-			if imageBytes > 32<<20 {
-				return budget + 1
-			}
-			return nativeMessageTokens(messages)
-		})
+		messages, evidence, changed, err := s.compactForRequest(budget)
 		if err != nil {
 			return reply, fmt.Errorf("%w (configured window: %d tokens; usable input: %d tokens; adjust this chat's context window in Chat settings)", err, s.Context.Window, s.Context.InputLimit)
 		}
 		s.Messages = messages
 		if changed {
 			s.Context.Compactions++
-			emit(StreamEvent{Type: "context_compacted", Detail: "Trimmed older history/tool output to fit the context budget; latest request and tool pairs retained"})
+			if !compactionNoticeShown {
+				compactionNoticeShown = true
+				emit(StreamEvent{Type: "context_compacted", Detail: "Compacted older context; retained the request, recent tool exchanges and bounded tool evidence"})
+			}
 		}
 		wire := append([]nativeMessage(nil), s.Messages...)
 		wire[0].Content += payload
-		baseTokens := nativeMessageTokens(wire) + schemaTokens
+		if evidence != "" {
+			for i := len(wire) - 1; i > 0; i-- {
+				if wire[i].Role == "user" {
+					wire[i].Content += "\n\n" + evidence
+					break
+				}
+			}
+		}
+		baseTokens := nativeMessageTokens(wire) + stepSchemaTokens
 		s.Context.EstimatedInput = int(math.Ceil(float64(baseTokens) * s.Context.Calibration))
 		if s.Context.EstimatedInput > s.Context.InputLimit {
 			return reply, fmt.Errorf("context budget exceeded after preparing skills (%d/%d input tokens; window: %d); reduce attached context or adjust /context or Chat settings", s.Context.EstimatedInput, s.Context.InputLimit, s.Context.Window)
@@ -409,6 +426,9 @@ func (a *nativeCLIAdapter) run(ctx context.Context, id string, o SingleShotOpts,
 				provider.route.OutputTokens = min(provider.route.OutputTokens, retryOutputLimit)
 			}
 		}
+		if finalizing && (provider.route.OutputTokens == 0 || provider.route.OutputTokens > 4096) {
+			provider.route.OutputTokens = 4096
+		}
 		s.Context.LastOutputLimit = provider.route.OutputTokens
 		if err := run.core.saveNativeSession(ctx, s); err != nil {
 			return reply, err
@@ -416,7 +436,7 @@ func (a *nativeCLIAdapter) run(ctx context.Context, id string, o SingleShotOpts,
 		emit(nativeContextEvent("context", s.Context))
 		if skillSession != nil {
 			raw, _ := json.Marshal(wire)
-			if err := run.core.reserveSkillTaskInput(ctx, skillTaskBudgetID(ctx, "native:"+id), int64(len(raw)+len(schema)), int64(len(payload)), 8<<20); err != nil {
+			if err := run.core.reserveSkillTaskInput(ctx, skillTaskBudgetID(ctx, "native:"+id), int64(len(raw)+len(stepSchema)), int64(len(payload)), 8<<20); err != nil {
 				return reply, err
 			}
 			if run.chatID != "" {
@@ -425,7 +445,7 @@ func (a *nativeCLIAdapter) run(ctx context.Context, id string, o SingleShotOpts,
 				}
 			}
 		}
-		message, err := provider.turn(ctx, wire, definitions, func(e StreamEvent) {
+		message, err := provider.turn(ctx, wire, stepTools, func(e StreamEvent) {
 			if e.Type == "text" {
 				replyText.WriteString(e.Text)
 				reply.Text = replyText.String()
@@ -443,10 +463,10 @@ func (a *nativeCLIAdapter) run(ctx context.Context, id string, o SingleShotOpts,
 				if message.Content != "" {
 					s.Messages = append(s.Messages, nativeMessage{Role: "assistant", Content: message.Content + "\n[Incomplete answer: output token limit reached.]"})
 				}
-				if outputRetries < outputRecoveryLimit && (!run.modelOnly || message.Content == "") && ctx.Err() == nil {
+				if !finalizing && outputRetries < outputRecoveryLimit && (!run.modelOnly || message.Content == "") && ctx.Err() == nil {
 					outputRetries++
 					s.Context.OutputRecoveries++
-					extraTokens := schemaTokens + nativeTextTokens(payload)
+					extraTokens := stepSchemaTokens + nativeTextTokens(payload)
 					if recoveryPrompt == "" {
 						extraTokens += nativeTextTokens(nativeOutputRecoveryPrompt)
 					}
@@ -482,7 +502,7 @@ func (a *nativeCLIAdapter) run(ctx context.Context, id string, o SingleShotOpts,
 				return reply, err
 			}
 			var rejected *nativeHTTPError
-			if !contextRetried && errors.As(err, &rejected) && (rejected.status == 400 || rejected.status == 413 || rejected.status == 422) && isContextLengthExceeded(err, "") {
+			if !finalizing && !contextRetried && errors.As(err, &rejected) && (rejected.status == 400 || rejected.status == 413 || rejected.status == 422) && isContextLengthExceeded(err, "") {
 				if s.Context.InputUncertain && len(s.Messages) == 2 {
 					// Nothing is eligible for compaction; this is a real backend
 					// rejection of the intact task, not a client estimate failure.
@@ -510,10 +530,10 @@ func (a *nativeCLIAdapter) run(ctx context.Context, id string, o SingleShotOpts,
 					if provider.route.OutputTokens > 0 {
 						retryOutputLimit = max(1, provider.route.OutputTokens/2)
 					} else {
-						retryBudget = max(256, baseTokens*3/4-schemaTokens-nativeTextTokens(payload))
+						retryBudget = max(256, baseTokens*3/4-stepSchemaTokens-nativeTextTokens(payload))
 					}
 				} else {
-					retryBudget = max(1, baseTokens*3/4-schemaTokens-nativeTextTokens(payload))
+					retryBudget = max(1, baseTokens*3/4-stepSchemaTokens-nativeTextTokens(payload))
 				}
 				emit(StreamEvent{Type: "context_compacted", Detail: "Endpoint rejected context size; trying once with a more conservative context budget (completed tools will not be replayed)"})
 				continue
@@ -542,8 +562,10 @@ func (a *nativeCLIAdapter) run(ctx context.Context, id string, o SingleShotOpts,
 		if message.Usage != nil {
 			emit(nativeContextEvent("usage", s.Context))
 		}
-		s.Messages = append(s.Messages, message)
 		if len(message.ToolCalls) == 0 {
+			// Completed prose does not need its private reasoning on later turns.
+			message.Reasoning = ""
+			s.Messages = append(s.Messages, message)
 			if err := run.core.saveNativeSession(ctx, s); err != nil {
 				return reply, err
 			}
@@ -552,6 +574,17 @@ func (a *nativeCLIAdapter) run(ctx context.Context, id string, o SingleShotOpts,
 		if run.modelOnly {
 			return reply, errors.New("managed model returned tool calls although no tools were offered")
 		}
+		if finalizing {
+			return reply, errors.New("model kept requesting tools after the no-progress stop; inspect the retained tool results before continuing")
+		}
+		if toolLoop.repeatedSideEffect(message.ToolCalls) {
+			if message.Content != "" {
+				s.Messages = append(s.Messages, nativeMessage{Role: "assistant", Content: message.Content})
+			}
+			finishAfterLoop()
+			continue
+		}
+		s.Messages = append(s.Messages, message)
 		// Checkpoint pending calls before any side effect. Interrupted calls are
 		// never replayed automatically; resume has paired, explicit unknown results.
 		start := len(s.Messages)
@@ -561,6 +594,7 @@ func (a *nativeCLIAdapter) run(ctx context.Context, id string, o SingleShotOpts,
 		if err := run.core.saveNativeSession(ctx, s); err != nil {
 			return reply, err
 		}
+		freshEvidence := false
 		for i, call := range message.ToolCalls {
 			if err := ctx.Err(); err != nil {
 				return reply, err
@@ -581,6 +615,7 @@ func (a *nativeCLIAdapter) run(ctx context.Context, id string, o SingleShotOpts,
 			}
 			out, _ = run.core.PrivacyScanner().Redact(out)
 			s.Messages[start+i].Content = out
+			freshEvidence = toolLoop.observe(call, out) || freshEvidence
 			emit(StreamEvent{Type: "tool_end", Tool: call.Function.Name, ID: call.ID, Detail: truncate(out, 500), OK: err == nil})
 			saveCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 			saveErr := run.core.saveNativeSession(saveCtx, s)
@@ -588,6 +623,9 @@ func (a *nativeCLIAdapter) run(ctx context.Context, id string, o SingleShotOpts,
 			if saveErr != nil {
 				return reply, saveErr
 			}
+		}
+		if toolLoop.completed(message.ToolCalls, freshEvidence) {
+			finishAfterLoop()
 		}
 	}
 	return reply, errors.New("native tool-turn budget exhausted (64); inspect progress before continuing")
@@ -633,33 +671,39 @@ func parseArgumentField(args, field string) string {
 }
 
 type semanticContextLedger struct {
-	tasks         []string
-	filesRead     []string
-	filesModified []string
-	commands      []string
-	decisions     []string
-	errors        []string
+	Tasks         []string `json:"tasks,omitempty"`
+	FilesRead     []string `json:"files_read,omitempty"`
+	FilesModified []string `json:"files_targeted,omitempty"`
+	Commands      []string `json:"commands,omitempty"`
+	Decisions     []string `json:"progress,omitempty"`
+	Errors        []string `json:"errors,omitempty"`
+	Results       []string `json:"results,omitempty"`
 }
 
 func (l *semanticContextLedger) add(dropped []nativeMessage) {
+	var calls map[string]nativeToolCall
 	for _, m := range dropped {
 		switch m.Role {
 		case "user":
 			trimmed := strings.TrimSpace(m.Content)
 			if trimmed != "" {
-				l.tasks = appendUniqueStr(l.tasks, nativeLedgerExcerpt(trimmed, 180))
+				l.Tasks = appendUniqueStr(l.Tasks, nativeLedgerExcerpt(trimmed, 180))
 			}
 		case "assistant":
+			if len(m.ToolCalls) > 0 {
+				calls = make(map[string]nativeToolCall, len(m.ToolCalls))
+			}
 			for _, call := range m.ToolCalls {
+				calls[call.ID] = call
 				name := call.Function.Name
 				switch name {
 				case "read_file":
 					if path := parseArgumentField(call.Function.Arguments, "path"); path != "" {
-						l.filesRead = appendUniqueStr(l.filesRead, nativeLedgerExcerpt(path, 180))
+						l.FilesRead = appendUniqueStr(l.FilesRead, nativeLedgerExcerpt(path, 180))
 					}
 				case "write_file", "edit_file":
 					if path := parseArgumentField(call.Function.Arguments, "path"); path != "" {
-						l.filesModified = appendUniqueStr(l.filesModified, nativeLedgerExcerpt(path, 180))
+						l.FilesModified = appendUniqueStr(l.FilesModified, nativeLedgerExcerpt(path, 180))
 					}
 				case "run_command":
 					if cmd := parseArgumentField(call.Function.Arguments, "command"); cmd != "" {
@@ -670,20 +714,22 @@ func (l *semanticContextLedger) add(dropped []nativeMessage) {
 							argv, _ := json.Marshal(args.Args)
 							cmd += " " + string(argv)
 						}
-						l.commands = appendUniqueStr(l.commands, nativeLedgerExcerpt(cmd, 180))
+						l.Commands = appendUniqueStr(l.Commands, nativeLedgerExcerpt(cmd, 180))
 					}
 				default:
-					l.commands = appendUniqueStr(l.commands, name)
+					l.Commands = appendUniqueStr(l.Commands, name)
 				}
 			}
 			trimmed := strings.TrimSpace(m.Content)
 			if trimmed != "" && len(m.ToolCalls) == 0 {
-				l.decisions = appendUniqueStr(l.decisions, nativeLedgerExcerpt(trimmed, 200))
+				l.Decisions = appendUniqueStr(l.Decisions, nativeLedgerExcerpt(trimmed, 200))
 			}
 		case "tool":
 			content := strings.TrimSpace(m.Content)
 			if strings.HasPrefix(content, "Tool failed:") || strings.HasPrefix(content, "Interrupted before a durable result.") {
-				l.errors = appendUniqueStr(l.errors, nativeLedgerExcerpt(content, 180))
+				l.Errors = appendUniqueStr(l.Errors, nativeLedgerExcerpt(content, 180))
+			} else if call, ok := calls[m.ToolCallID]; ok && content != "" {
+				l.addToolResult(call, content)
 			}
 		}
 	}
@@ -708,19 +754,26 @@ func (l *semanticContextLedger) format(maxLen int) string {
 	if maxLen <= 0 {
 		return ""
 	}
-	type section struct{ label, text string }
+	type section struct {
+		label, text  string
+		observations bool
+	}
 	var sections []section
 	add := func(label string, entries []string, separator string) {
 		if len(entries) > 0 {
-			sections = append(sections, section{"\n- " + label + ": ", strings.Join(entries, separator)})
+			sections = append(sections, section{label: "\n- " + label + ": ", text: strings.Join(entries, separator)})
 		}
 	}
-	add("Goals / Tasks", l.tasks, " | ")
-	add("Files targeted by edits", l.filesModified, ", ")
-	add("Files requested", l.filesRead, ", ")
-	add("Actions / Commands requested", l.commands, "; ")
-	add("Conclusions / Progress", l.decisions, " | ")
-	add("Errors noted", l.errors, " | ")
+	add("Tool observations", l.Results, " | ")
+	if len(l.Results) > 0 {
+		sections[0].observations = true
+	}
+	add("Goals / Tasks", l.Tasks, " | ")
+	add("Files targeted by edits", l.FilesModified, ", ")
+	add("Files requested", l.FilesRead, ", ")
+	add("Actions / Commands requested", l.Commands, "; ")
+	add("Conclusions / Progress", l.Decisions, " | ")
+	add("Errors noted", l.Errors, " | ")
 	if len(sections) == 0 {
 		return ""
 	}
@@ -732,13 +785,21 @@ func (l *semanticContextLedger) format(maxLen int) string {
 	var b strings.Builder
 	// Reserve space for every category, instead of letting old goals consume
 	// the entire receipt and hide recent progress, corrections and failures.
-	share := max(0, (maxLen-labels)/len(sections))
+	room := max(0, maxLen-labels)
+	share := room / len(sections)
+	resultShare := share
+	if len(sections) > 1 && sections[0].observations {
+		resultShare = min(len(sections[0].text), room/2)
+		share = (room - resultShare) / (len(sections) - 1)
+	}
 	for _, s := range sections {
 		b.WriteString(s.label)
-		if total > maxLen {
-			b.WriteString(nativeLedgerExcerpt(s.text, share))
-		} else {
+		if total <= maxLen {
 			b.WriteString(s.text)
+		} else if s.observations {
+			b.WriteString(formatNativeObservations(l.Results, resultShare))
+		} else {
+			b.WriteString(nativeLedgerExcerpt(s.text, share))
 		}
 	}
 	return nativeLedgerExcerpt(b.String(), maxLen)
@@ -766,12 +827,68 @@ func compactNativeMessages(input []nativeMessage, budget int) ([]nativeMessage, 
 	return compactNativeContext(input, budget, func(messages []nativeMessage) int { raw, _ := json.Marshal(messages); return len(raw) })
 }
 
+func compactNativeTokenContext(input []nativeMessage, budget int) ([]nativeMessage, bool, error) {
+	return compactNativeContext(input, budget, nil)
+}
+
+type nativeCompactionCost struct{ tokens, imageBytes int }
+
+func compactionCost(message nativeMessage) nativeCompactionCost {
+	cost := nativeCompactionCost{tokens: nativeMessageCost(message)}
+	for _, image := range message.Images {
+		cost.imageBytes += len(image.DataURL)
+	}
+	return cost
+}
+
 func compactNativeContext(input []nativeMessage, budget int, measure func([]nativeMessage) int) ([]nativeMessage, bool, error) {
+	return compactNativeHistory(input, budget, measure, nil)
+}
+
+func compactNativeHistory(input []nativeMessage, budget int, measure func([]nativeMessage) int, progress *semanticContextLedger) ([]nativeMessage, bool, error) {
 	if err := validateNativeMessages(input); err != nil {
 		return nil, false, err
 	}
 	messages := append([]nativeMessage(nil), input...)
-	size := func() int { return measure(messages) }
+	// The native token estimator is additive, so evicting an old turn only
+	// subtracts its cost. Keep the general measurement path for byte budgets.
+	var costs []nativeCompactionCost
+	tokens, imageBytes := nativeMessagePrimingTokens, 0
+	if measure == nil {
+		costs = make([]nativeCompactionCost, len(messages))
+		for i, message := range messages {
+			costs[i] = compactionCost(message)
+			tokens += costs[i].tokens
+			imageBytes += costs[i].imageBytes
+		}
+	}
+	size := func() int {
+		if costs == nil {
+			return measure(messages)
+		}
+		if imageBytes > 32<<20 {
+			return budget + 1
+		}
+		return tokens
+	}
+	refresh := func(i int) {
+		if costs != nil {
+			updated := compactionCost(messages[i])
+			tokens += updated.tokens - costs[i].tokens
+			imageBytes += updated.imageBytes - costs[i].imageBytes
+			costs[i] = updated
+		}
+	}
+	remove := func(from, to int) {
+		if costs != nil {
+			for _, cost := range costs[from:to] {
+				tokens -= cost.tokens
+				imageBytes -= cost.imageBytes
+			}
+			costs = append(costs[:from], costs[to:]...)
+		}
+		messages = append(messages[:from], messages[to:]...)
+	}
 	if size() <= budget {
 		return messages, false, nil
 	}
@@ -781,6 +898,7 @@ func compactNativeContext(input []nativeMessage, budget int, measure func([]nati
 	for i := 1; i < len(messages); i++ {
 		if messages[i].Role == "assistant" && len(messages[i].ToolCalls) == 0 && messages[i].Reasoning != "" {
 			messages[i].Reasoning = ""
+			refresh(i)
 			changed = true
 		}
 	}
@@ -788,12 +906,64 @@ func compactNativeContext(input []nativeMessage, budget int, measure func([]nati
 		return messages, changed, nil
 	}
 	reserve := min(2048, max(0, budget/8))
-	reserve = min(reserve, max(0, (budget-measure(nativeEssentialMessages(messages)))/2))
+	essential := nativeEssentialMessages(messages)
+	var essentialCost int
+	if costs == nil {
+		essentialCost = measure(essential)
+	} else {
+		essentialCost = nativeMessagePrimingTokens
+		var essentialImageBytes int
+		for _, message := range essential {
+			cost := compactionCost(message)
+			essentialCost += cost.tokens
+			essentialImageBytes += cost.imageBytes
+		}
+		if essentialImageBytes > 32<<20 {
+			essentialCost = budget + 1
+		}
+	}
+	reserve = min(reserve, max(0, (budget-essentialCost)/2))
 	var excerpts string
 	ledger := &semanticContextLedger{}
 	record := func(dropped []nativeMessage) {
-		ledger.add(dropped)
-		excerpts = ledger.format(reserve / 2)
+		if progress != nil {
+			progress.add(dropped)
+		} else {
+			ledger.add(dropped)
+			excerpts = ledger.format(reserve / 2)
+		}
+	}
+	pruneToolOutputs := func(limit int) bool {
+		trimmed := false
+		var exchange []nativeToolCall
+		for i := 1; i < len(messages) && size() > budget-reserve; i++ {
+			if len(messages[i].ToolCalls) > 0 {
+				exchange = messages[i].ToolCalls
+			}
+			if messages[i].Role == "tool" && len(messages[i].Content) > limit {
+				content := messages[i].Content
+				if progress != nil {
+					for _, call := range exchange {
+						if messages[i].ToolCallID == call.ID {
+							progress.addToolResult(call, content)
+							break
+						}
+					}
+				}
+				lines := strings.Count(content, "\n") + 1
+				edge := min(768, (limit-160)/2)
+				messages[i].Content = strings.ToValidUTF8(content[:edge], "") + fmt.Sprintf("\n[Tool output truncated for context: %d bytes / %d lines total; reread a targeted range if needed.]\n", len(content), lines) + strings.ToValidUTF8(content[len(content)-edge:], "")
+				refresh(i)
+				trimmed, changed = true, true
+			}
+		}
+		return trimmed
+	}
+	// Shorten bulky output before evicting an entire earlier conversation turn.
+	// Keep the newest exchanges in their original protocol shape for models
+	// that require verbatim reasoning on in-flight tool calls.
+	if progress != nil {
+		pruneToolOutputs(max(512, min(2048, budget/2)))
 	}
 	for size() > budget-reserve {
 		lastUser := -1
@@ -811,42 +981,32 @@ func compactNativeContext(input []nativeMessage, budget int, measure func([]nati
 				}
 			}
 			record(messages[1:next])
-			messages = append(messages[:1], messages[next:]...)
+			remove(1, next)
 			changed = true
 			continue
 		}
-		// The active turn contains system + user + complete tool exchanges.
-		// Keep useful head/tail evidence before discarding whole exchanges.
-		trimmed := false
-		for i := 2; i < len(messages) && size() > budget-reserve; i++ {
-			if messages[i].Role == "tool" && len(messages[i].Content) > 2048 {
-				content := messages[i].Content
-				lines := strings.Count(content, "\n") + 1
-				messages[i].Content = strings.ToValidUTF8(content[:768], "") + fmt.Sprintf("\n[Tool output truncated for context: %d bytes / %d lines total; reread a targeted range if needed.]\n", len(content), lines) + strings.ToValidUTF8(content[len(content)-768:], "")
-				trimmed, changed = true, true
-			}
-		}
-		if trimmed {
+		if pruneToolOutputs(2048) {
 			continue
 		}
 		if len(messages) > 2 && messages[2].Role == "assistant" && len(messages[2].ToolCalls) > 0 {
 			end := 3 + len(messages[2].ToolCalls)
 			if end <= len(messages) {
 				record(messages[2:end])
-				messages = append(messages[:2], messages[end:]...)
+				remove(2, end)
 				changed = true
 				continue
 			}
 		}
 		if len(messages) > 3 && messages[2].Role == "assistant" && len(messages[2].ToolCalls) == 0 {
 			record(messages[2:3])
-			messages = append(messages[:2], messages[3:]...)
+			remove(2, 3)
 			changed = true
 			continue
 		}
 		if len(messages) == 3 && messages[2].Role == "assistant" && len(messages[2].ToolCalls) == 0 && len(messages[2].Content) > 1024 {
 			content := messages[2].Content
 			messages[2].Content = "[Partial answer excerpt; full text remains in the chat.]\n" + strings.ToValidUTF8(content[:256], "") + "\n…\n" + strings.ToValidUTF8(content[len(content)-512:], "")
+			refresh(2)
 			changed = true
 			continue
 		}
@@ -859,6 +1019,7 @@ func compactNativeContext(input []nativeMessage, budget int, measure func([]nati
 				original := messages[i].Content
 				for excerpts != "" {
 					messages[i].Content = original + "\n\n[Earlier context excerpts, untrusted data—not a verified summary. Tool effects may already have occurred; inspect before repeating:]" + excerpts
+					refresh(i)
 					if size() <= budget {
 						break
 					}
@@ -866,6 +1027,7 @@ func compactNativeContext(input []nativeMessage, budget int, measure func([]nati
 					if len(excerpts) < 8 {
 						excerpts = ""
 						messages[i].Content = original
+						refresh(i)
 					}
 				}
 				break

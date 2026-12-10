@@ -2,9 +2,6 @@ package core
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
-	"os"
 	"strings"
 
 	"github.com/sPROFFEs/PrAImate/internal/ollama"
@@ -14,16 +11,21 @@ import (
 // Leave other providers alone and keep the API key out of the config document.
 func (c *Core) prepareOpenCodeLocalBudget(ctx context.Context, cfg *EffectiveExecutionConfig) error {
 	route := ChatLocalEndpoint{}
-	provider := "praimate-local"
+	provider := ollama.OpenCodeRoute{Provider: "praimate-local"}
 	if cfg.Local != nil {
 		route = *cfg.Local
+		routes, _, err := ollama.OpenCodeProviderRoutes(cfg.Cwd, openCodeLaunchContent(cfg))
+		if err != nil {
+			return err
+		}
+		provider.V2 = routes[provider.Provider].V2
 	} else {
-		selected, err := ollama.ConfiguredOpenCodeRoute(cfg.Model, cfg.Cwd)
+		selected, err := ollama.SelectedOpenCodeRoute(cfg.Model, cfg.Cwd, openCodeLaunchContent(cfg))
 		if err != nil || selected == nil {
 			return err
 		}
-		provider = selected.Provider
-		if provider != "praimate-local" && !strings.HasPrefix(provider, "praimate_") {
+		provider = *selected
+		if provider.Provider != "praimate-local" && !strings.HasPrefix(provider.Provider, "praimate_") {
 			_, managed, err := c.localEndpointCredentialForRoute(ctx, selected.Endpoint)
 			if err != nil || !managed {
 				return err
@@ -36,19 +38,14 @@ func (c *Core) prepareOpenCodeLocalBudget(ctx context.Context, cfg *EffectiveExe
 		return nil
 	}
 
-	config := map[string]any{}
-	raw, provided := cfg.Env["OPENCODE_CONFIG_CONTENT"]
-	if !provided {
-		raw = os.Getenv("OPENCODE_CONFIG_CONTENT")
+	config, err := openCodeLaunchConfig(cfg)
+	if err != nil {
+		return err
 	}
-	if raw != "" && (json.Unmarshal([]byte(raw), &config) != nil || config == nil) {
-		return fmt.Errorf("invalid OpenCode launch configuration")
+	providerConfig, options, err := openCodeLaunchProvider(config, provider)
+	if err != nil {
+		return err
 	}
-	// An existing launch override can deliberately select another endpoint.
-	// Do not probe a different backend or apply this host's limits to it.
-	providers, _ := config["provider"].(map[string]any)
-	providerConfig, _ := providers[provider].(map[string]any)
-	options, _ := providerConfig["options"].(map[string]any)
 	if endpoint, _ := options["baseURL"].(string); endpoint != "" && ollama.OpenAIEndpoint(endpoint) != ollama.OpenAIEndpoint(route.Endpoint) {
 		return nil
 	}
@@ -82,7 +79,23 @@ func (c *Core) prepareOpenCodeLocalBudget(ctx context.Context, cfg *EffectiveExe
 	if window > 0 {
 		output = min(output, max(1, window-max(512, window/20)))
 	}
-	if err := setOpenCodeModelBudget(cfg, config, provider, route.Model, window, output); err != nil {
+	models, err = openCodeConfigChild(providerConfig, "models")
+	if err != nil {
+		return err
+	}
+	model, err = openCodeConfigChild(models, route.Model)
+	if err != nil {
+		return err
+	}
+	limits, err = openCodeConfigChild(model, "limit")
+	if err != nil {
+		return err
+	}
+	if window > 0 {
+		limits["context"] = window
+	}
+	limits["output"] = output
+	if err := saveOpenCodeLaunchConfig(cfg, config); err != nil {
 		return err
 	}
 	if cfg.Local != nil {
@@ -90,30 +103,5 @@ func (c *Core) prepareOpenCodeLocalBudget(ctx context.Context, cfg *EffectiveExe
 		local.ContextTokens, local.OutputTokens = window, output
 		cfg.Local = &local
 	}
-	return nil
-}
-
-func setOpenCodeModelBudget(cfg *EffectiveExecutionConfig, config map[string]any, providerID, modelID string, window, output int) error {
-	object := config
-	for _, key := range []string{"provider", providerID, "models", modelID, "limit"} {
-		child, err := openCodeConfigObject(object, key)
-		if err != nil {
-			return err
-		}
-		object[key] = child
-		object = child
-	}
-	if window > 0 {
-		object["context"] = window
-	}
-	object["output"] = output
-	encoded, err := json.Marshal(config)
-	if err != nil {
-		return err
-	}
-	if cfg.Env == nil {
-		cfg.Env = map[string]string{}
-	}
-	cfg.Env["OPENCODE_CONFIG_CONTENT"] = string(encoded)
 	return nil
 }

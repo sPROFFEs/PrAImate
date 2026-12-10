@@ -12,13 +12,14 @@ test('reasoning, steps, retries and paired tools survive the shared chat reducer
     { type: 'step_start' }, { type: 'reasoning', text: 'Inspect ' }, { type: 'reasoning', text: 'files' },
     { type: 'tool_start', id: 'a', tool: 'read' }, { type: 'tool_start', id: 'b', tool: 'write' },
     { type: 'tool_end', id: 'b', ok: false }, { type: 'retry', detail: 'Retry in 2s' },
-    { type: 'step_finish', ok: true }, { type: 'text', text: 'Answer' },
+    { type: 'loop_guard', detail: 'Repeated reads' }, { type: 'step_finish', ok: true }, { type: 'text', text: 'Answer' },
   ]) state = applyChatStreamEvent(state, event)
   assert.equal(state.text, 'Answer')
   assert.equal(state.activity[1].text, 'Inspect files')
   assert.equal(state.activity.find(item => item.id === 'a').done, false)
   assert.equal(state.activity.find(item => item.id === 'b').ok, false)
   assert.ok(state.activity.some(item => item.type === 'retry'))
+  assert.ok(state.activity.some(item => item.type === 'loop_guard' && item.detail === 'Repeated reads'))
   assert.deepEqual(original, emptyChatStream())
 })
 

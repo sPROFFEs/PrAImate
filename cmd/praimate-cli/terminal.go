@@ -15,7 +15,11 @@ import (
 	"golang.org/x/term"
 )
 
-var errInputCanceled = errors.New("input cancelled")
+var (
+	errInputCanceled = errors.New("input cancelled")
+	errSelectUp      = errors.New("selection up")
+	errSelectDown    = errors.New("selection down")
+)
 
 const interactiveHelp = `Commands:
   /help                 Show this help
@@ -29,23 +33,24 @@ const interactiveHelp = `Commands:
   /pin PATH             Pin a workspace file permanently into system context
   /pinned               List currently pinned context files
   /unpin PATH|all       Unpin a pinned file or all pinned files
-  /diff [staged]        Show working tree diff (or staged changes)
+  /diff [staged|files]  Show a diff or select a changed file
   /export [PATH]        Export full chat transcript to a Markdown file
   /repomap [on|off]     Show or toggle ambient repository map
   /mcp, /skills         Show configured core tools and skills
-  /sessions             Choose a native core chat
+  /sessions [here|all]  Choose a native chat
+  /history              Show the previous page of saved messages
   /compact              Compact model history (lossy; drops old images)
   /clear                Start a new chat, keeping the previous transcript
   /exit                 Exit (also Ctrl+D on an empty prompt)
   ! <COMMAND>           Run a shell command directly in the workspace
-Keys: arrows/history, Home/End, Tab command and argument completion.
-Selectors: type a number; n/p changes page; Enter cancels.
+Keys: arrows/history, Ctrl+R searches history, Ctrl+G stashes/restores the draft, Tab completes.
+Selectors: arrows or a number select, n/p changes page, text filters, q cancels.
 Multiline: enclose in """ ... """ or end a line with \. Bracketed paste
 keeps newlines; press Enter after pasting. Pasted slash commands are sent as text.
 Ctrl+C cancels the current turn or clears the current input.
 Images go to the selected endpoint; they are not text-redacted.`
 
-var slashCommands = []string{"/help", "/status", "/context", "/models", "/model", "/tools", "/attach", "/attachments", "/detach", "/pin", "/pinned", "/unpin", "/diff", "/export", "/repomap", "/mcp", "/skills", "/sessions", "/compact", "/clear", "/exit"}
+var slashCommands = []string{"/help", "/status", "/context", "/models", "/model", "/tools", "/attach", "/attachments", "/detach", "/pin", "/pinned", "/unpin", "/diff", "/export", "/repomap", "/mcp", "/skills", "/sessions", "/history", "/compact", "/clear", "/exit"}
 
 func completeCommand(line string, pos int, key rune) (string, int, bool) {
 	if key != '\t' || pos != len(line) || !strings.HasPrefix(line, "/") || strings.ContainsAny(line, " \t\n") {
@@ -248,6 +253,7 @@ type promptInput struct {
 	last     byte
 	sequence string
 	pasted   bool
+	navigate bool
 }
 
 func (in *terminalInput) begin(ctx context.Context) *promptInput {
@@ -298,14 +304,23 @@ func (r *promptInput) Read(p []byte) (int, error) {
 	if r.sequence == "\x1b[200~" {
 		r.pasted = true
 	}
+	if r.navigate && !r.pasted {
+		switch {
+		case strings.HasSuffix(r.sequence, "\x1b[A"), strings.HasSuffix(r.sequence, "\x1bOA"):
+			return 0, errSelectUp
+		case strings.HasSuffix(r.sequence, "\x1b[B"), strings.HasSuffix(r.sequence, "\x1bOB"):
+			return 0, errSelectDown
+		}
+	}
 	return 1, nil
 }
 
 type terminalEditor struct {
-	input    *terminalInput
-	history  terminalHistory
-	readMu   sync.Mutex
-	complete func(string, int, rune) (string, int, bool)
+	input                              *terminalInput
+	history                            terminalHistory
+	readMu                             sync.Mutex
+	complete                           func(string, int, rune) (string, int, bool)
+	draft, draftScope, savedDraftScope string
 }
 
 func (e *terminalEditor) read(ctx context.Context, prompt string, approval bool) (string, bool, error) {
@@ -318,6 +333,11 @@ func (e *terminalEditor) read(ctx context.Context, prompt string, approval bool)
 	defer term.Restore(int(os.Stdin.Fd()), state)
 	r := e.input.begin(ctx)
 	defer r.close()
+	return e.readPrompt(r, prompt, approval)
+}
+
+func (e *terminalEditor) readPrompt(r *promptInput, prompt string, approval bool) (string, bool, error) {
+	r.last, r.sequence, r.pasted = 0, "", false
 	editor := term.NewTerminal(struct {
 		io.Reader
 		io.Writer
@@ -327,9 +347,40 @@ func (e *terminalEditor) read(ctx context.Context, prompt string, approval bool)
 	}
 	if !approval {
 		editor.History = &e.history
-		editor.AutoCompleteCallback = completeCommand
-		if e.complete != nil {
-			editor.AutoCompleteCallback = e.complete
+		complete := e.complete
+		if complete == nil {
+			complete = completeCommand
+		}
+		var query, last string
+		index := 0
+		editor.AutoCompleteCallback = func(line string, pos int, key rune) (string, int, bool) {
+			if key == 7 && !r.pasted {
+				if line != "" {
+					e.draft, e.savedDraftScope = line, e.draftScope
+					return "", 0, true
+				}
+				if e.savedDraftScope == e.draftScope {
+					line, e.draft = e.draft, ""
+					return line, len(line), true
+				}
+				return line, pos, true
+			}
+			if key != 18 || r.pasted {
+				return complete(line, pos, key)
+			}
+			if line != last || index == 0 {
+				query, index = strings.ToLower(line), 0
+			}
+			for index < e.history.Len() {
+				entry := e.history.At(index)
+				index++
+				if !strings.Contains(entry, "\n") && strings.Contains(strings.ToLower(entry), query) {
+					last = entry
+					return entry, len(entry), true
+				}
+			}
+			index, last = 0, ""
+			return line, pos, true
 		}
 	}
 	editor.SetBracketedPasteMode(true)
@@ -352,55 +403,110 @@ func (e *terminalEditor) choose(ctx context.Context, title string, options []str
 		fmt.Fprintln(os.Stderr, "No options available.")
 		return -1, nil
 	}
+	e.readMu.Lock()
+	defer e.readMu.Unlock()
+	state, err := term.MakeRaw(int(os.Stdin.Fd()))
+	if err != nil {
+		return -1, err
+	}
+	defer term.Restore(int(os.Stdin.Fd()), state)
+	reader := e.input.begin(ctx)
+	reader.navigate = true
+	defer reader.close()
 	const pageSize = 10
-	page := 0
+	filtered := selectorMatches(options, "")
+	page, active := max(0, current)/pageSize, max(0, current)
+	var moved bool
 	labelWidth := 72
 	if columns, _, err := term.GetSize(int(os.Stderr.Fd())); err == nil {
 		labelWidth = max(20, columns-8)
 	}
-	if current >= 0 {
-		page = current / pageSize
-	}
 	for {
 		start := page * pageSize
-		end := min(start+pageSize, len(options))
-		fmt.Fprintf(os.Stderr, "\n%s (%d/%d)\n", title, page+1, (len(options)+pageSize-1)/pageSize)
+		end := min(start+pageSize, len(filtered))
+		fmt.Fprintf(os.Stderr, "\n%s (%d/%d)\n", title, page+1, max(1, (len(filtered)+pageSize-1)/pageSize))
+		if len(filtered) == 0 {
+			fmt.Fprintln(os.Stderr, "No matches. Type a different filter or * to show all.")
+		}
 		for i := start; i < end; i++ {
 			marker := " "
-			if i == current {
-				marker = "*"
+			if i == active && (moved || current >= 0) {
+				marker = ">"
 			}
-			label := strings.NewReplacer("\r", " ", "\n", " ").Replace(options[i])
+			label := strings.NewReplacer("\r", " ", "\n", " ").Replace(options[filtered[i]])
 			fmt.Fprintf(safeTerminalWriter{os.Stderr}, " %s %2d  %s\n", marker, i-start+1, truncateRunes(label, labelWidth))
 		}
-		line, pasted, err := e.read(ctx, "Select # · n/p page · Enter cancel > ", true)
+		line, pasted, err := e.readPrompt(reader, "Select # or ↑/↓ · type to filter · q cancels > ", true)
+		if errors.Is(err, errSelectUp) || errors.Is(err, errSelectDown) {
+			if len(filtered) > 0 {
+				if errors.Is(err, errSelectUp) {
+					active = max(0, active-1)
+				} else if moved || current >= 0 {
+					active = min(len(filtered)-1, active+1)
+				}
+				page, moved = active/pageSize, true
+			}
+			continue
+		}
 		if errors.Is(err, errInputCanceled) || errors.Is(err, io.EOF) {
 			return -1, nil
 		}
 		if err != nil {
 			return -1, err
 		}
-		if pasted || strings.TrimSpace(line) == "" || strings.EqualFold(line, "q") {
+		line = strings.TrimSpace(line)
+		if pasted || strings.EqualFold(line, "q") {
 			return -1, nil
 		}
-		switch strings.ToLower(strings.TrimSpace(line)) {
-		case "n":
-			if end < len(options) {
-				page++
+		if line == "" {
+			if moved && active < len(filtered) {
+				return filtered[active], nil
 			}
-			continue
-		case "p":
-			if page > 0 {
+			return -1, nil
+		}
+		line = strings.ToLower(line)
+		switch line {
+		case "n", "p":
+			if line == "n" && end < len(filtered) {
+				page++
+			} else if line == "p" && page > 0 {
 				page--
 			}
+			active, moved = page*pageSize, true
 			continue
 		}
-		index, err := strconv.Atoi(strings.TrimSpace(line))
-		if err == nil && index >= 1 && index <= end-start {
-			return start + index - 1, nil
+		if number, err := strconv.Atoi(line); err == nil {
+			if number > 0 && start+number-1 < end {
+				return filtered[start+number-1], nil
+			}
+			fmt.Fprintln(os.Stderr, "Choose a number shown on this page.")
+			continue
 		}
-		fmt.Fprintln(os.Stderr, "Choose a shown number, n/p, or Enter to cancel.")
+		filtered = selectorMatches(options, line)
+		page, active, moved = 0, 0, false
 	}
+}
+
+func selectorMatches(options []string, query string) []int {
+	if query == "*" {
+		query = ""
+	}
+	terms := strings.Fields(strings.ToLower(query))
+	matches := make([]int, 0, len(options))
+	for i, option := range options {
+		option = strings.ToLower(option)
+		matched := true
+		for _, term := range terms {
+			if !strings.Contains(option, term) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			matches = append(matches, i)
+		}
+	}
+	return matches
 }
 
 func readEditedInput(editor *term.Terminal, reader *promptInput, approval bool) (string, bool, error) {

@@ -34,3 +34,18 @@ func TestTextRendererStripsModelTerminalControls(t *testing.T) {
 		t.Fatalf("unsafe or unstyled model output: %q", got)
 	}
 }
+
+func TestTextRendererPreviewsPartialLineAndCommitsMarkdown(t *testing.T) {
+	var out bytes.Buffer
+	renderer := newTextRenderer(&out, false, 40)
+	renderer.preview = true
+	renderer.WriteChunk("**First")
+	if !strings.Contains(out.String(), "First") || strings.Contains(out.String(), "\n") {
+		t.Fatalf("first fragment should appear before a newline: %q", out.String())
+	}
+	renderer.WriteChunk(" reply**\n")
+	renderer.Flush()
+	if !strings.HasSuffix(out.String(), "\r\x1b[2KFirst reply\n") {
+		t.Fatalf("provisional line was not replaced by committed Markdown: %q", out.String())
+	}
+}
