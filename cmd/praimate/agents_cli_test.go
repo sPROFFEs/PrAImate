@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/sPROFFEs/PrAImate/internal/core"
+	"github.com/sPROFFEs/PrAImate/internal/hosttls"
 	"github.com/sPROFFEs/PrAImate/internal/launcher"
 	"github.com/sPROFFEs/PrAImate/internal/store"
 )
@@ -76,8 +77,6 @@ func (a *externalWorkflowTestAdapter) ResumeStream(context.Context, string, core
 type agentPromptTestAdapter struct {
 	t             *testing.T
 	expectedModel string
-	expectedURL   string
-	expectedToken string
 }
 
 func (agentPromptTestAdapter) Name() string                    { return "openclaude" }
@@ -86,18 +85,29 @@ func (agentPromptTestAdapter) SupportsResume() bool            { return false }
 func (agentPromptTestAdapter) Resume(context.Context, string, core.ResumeOpts) (*core.Reply, error) {
 	return nil, errors.New("resume unsupported")
 }
-func (a agentPromptTestAdapter) SingleShot(_ context.Context, opts core.SingleShotOpts) (*core.Reply, error) {
+func (a agentPromptTestAdapter) SingleShot(ctx context.Context, opts core.SingleShotOpts) (*core.Reply, error) {
 	if opts.Tools != "" {
 		a.t.Fatalf("headless Safe inherited wider tools policy %q", opts.Tools)
 	}
 	if opts.Model != a.expectedModel {
 		a.t.Fatalf("model = %q, want %q", opts.Model, a.expectedModel)
 	}
-	if opts.Env["OPENAI_BASE_URL"] != a.expectedURL {
-		a.t.Fatalf("endpoint = %q, want %q", opts.Env["OPENAI_BASE_URL"], a.expectedURL)
+	base, token := opts.Env["OPENAI_BASE_URL"], opts.Env["OPENAI_API_KEY"]
+	if !strings.HasPrefix(base, "http://127.0.0.1:") || token == "" || token == "db-secret" {
+		a.t.Fatal("OpenClaude did not receive a scoped local TLS route")
 	}
-	if opts.Env["OPENAI_API_KEY"] != a.expectedToken {
-		a.t.Fatalf("endpoint token = %q, want encrypted setting", opts.Env["OPENAI_API_KEY"])
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/models", nil)
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusNoContent {
+		a.t.Fatalf("model catalogue through TLS bridge returned %s", res.Status)
 	}
 	return &core.Reply{Text: "reviewed: " + opts.Message, ExitCode: 0}, nil
 }
@@ -113,12 +123,29 @@ func TestRunAgentPromptProducesStableJSONAndRemovesTemporaryChat(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := launcher.SaveConfig(&launcher.Config{DefaultLocalEndpoint: "https://llm.example/v1"}); err != nil {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" || r.Header.Get("Authorization") != "Bearer db-secret" {
+			t.Error("TLS bridge did not preserve the provider endpoint and saved credential")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer upstream.Close()
+	if err := launcher.SaveConfig(&launcher.Config{DefaultLocalEndpoint: upstream.URL + "/v1"}); err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()
 	c, err := core.New(core.Options{Store: st})
 	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	cert, err := hosttls.Inspect(context.Background(), upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.TrustLocalHostCertificate(context.Background(), upstream.URL, cert.Trust); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.SetSetting(context.Background(), core.ScopeCLI, "local_llm.api_key", []byte(`"db-secret"`)); err != nil {
@@ -145,7 +172,7 @@ surfaces: [chat]
 		t.Fatal(err)
 	}
 	core.RegisterCLIAdapter(agentPromptTestAdapter{
-		t: t, expectedModel: "qwen3-coder", expectedURL: "https://llm.example/v1", expectedToken: "db-secret",
+		t: t, expectedModel: "qwen3-coder",
 	})
 	t.Cleanup(func() { core.RegisterCLIAdapter(core.NewOpenClaudeAdapter()) })
 
