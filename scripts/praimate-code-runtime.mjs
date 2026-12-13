@@ -8,7 +8,7 @@ function replaceRequired(file, marker, anchor, replacement) {
   const source = readFileSync(file, 'utf8').replace(/\r\n/g, '\n')
   if (source.includes(marker)) return
   if (source.split(anchor).length !== 2) throw new Error(`PrAImate runtime patch anchor changed in ${file}`)
-  writeFileSync(file, source.replace(anchor, replacement))
+  writeFileSync(file, source.replace(anchor, () => replacement))
 }
 
 if (existsSync(v2Build)) {
@@ -34,6 +34,14 @@ if (existsSync(v2Build)) {
     '  const sumsUrl = assets ? assets.get("SHASUMS256.txt") : `${releaseURL}/SHASUMS256.txt`\n' +
     '  if (!sumsUrl) throw new Error(`Bun release ${release} does not include SHASUMS256.txt`)\n' +
     '  const token = assets ? process.env.GH_TOKEN ?? process.env.GITHUB_TOKEN : undefined')
+  // Windows build hosts have Python, but may lack unzip on Bun's PATH.
+  replaceRequired(v2Build, 'praimate:bun-archive', '  await $`unzip -oq ${archive} -d ${cache}`',
+    '  if (process.platform === "win32") { // praimate:bun-archive\n' +
+    '    const python = process.env.PRAIMATE_BUILD_PYTHON || "python3"\n' +
+    '    await $`${python} -m zipfile -e ${archive} ${cache}`\n' +
+    '  } else {\n' +
+    '    await $`unzip -oq ${archive} -d ${cache}`\n' +
+    '  }')
   // The upstream shared service does not inherit per-invocation provider keys,
   // MCP configuration or certificate trust. Keep each default launch private.
   replaceRequired(resolve(root, 'packages/cli/src/services/server-connection.ts'), 'praimate:standalone',
