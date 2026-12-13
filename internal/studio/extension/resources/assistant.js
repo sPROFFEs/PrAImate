@@ -144,10 +144,13 @@
       for(const item of items) {
         const card=element('div','','card');card.append(element('strong',item.name),element('p',item.description,'hint'));
         const run=async action=>{try{await rpc('assistant.artifacts.'+action,{id:item.artifact_id});await loadPackages(root);}catch(e){fail(e);}};
-        card.appendChild(button(item.installed?'Repair':'Install',()=>run('install'),!catalogue.distribution_ready));
+        const install=button(item.installed?'Repair':'Install',()=>run('install'),!catalogue.distribution_ready);
+        install.className='primary';
+        card.appendChild(install);
         if(item.installed){
           const dependents=item.kind==='runtime' ? items.filter(model=>model.installed && model.runtime_id===item.artifact_id) : [];
           const remove=button('Remove',()=>run('remove'),dependents.length>0);
+          remove.className='danger';
           if(dependents.length){
             const reason=element('p','Remove '+dependents.map(model=>model.name).join(', ')+' before removing this runtime.','hint');
             reason.id='runtime-dependents-'+item.id;
