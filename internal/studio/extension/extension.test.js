@@ -1115,3 +1115,43 @@ test('worker Markdown preserves fenced code literally and never loads raw HTML',
   assert.match(html, /<pre><code>&lt;img src=x&gt; \*\*literal\*\*/);
   assert.doesNotMatch(html, /<img|<strong>/);
 });
+
+test('Studio Markdown renders safe workspace links alongside web links', () => {
+  const h = webviewHarness();
+  const markdown = '[file](<src/my file.go:4:2>) [folder](docs/) [web](https://example.test/) [unsafe](command:run) `[literal](src/main.go)`';
+  const html = h.eval('markdown('+JSON.stringify(markdown)+')');
+  assert.match(html,/data-workspace-target="src\/my file\.go:4:2"/);
+  assert.match(html,/data-workspace-target="docs\/"/);
+  assert.match(html,/href="https:\/\/example\.test\//);
+  assert.doesNotMatch(html,/command:/);
+  assert.match(html,/<code>\[literal\]\(src\/main\.go\)<\/code>/);
+});
+
+test('Studio opens the resolved chat document at the selected line and column', async () => {
+  const file = '/workspace/src/main.go';
+  const h = extensionHarness('linux',true,null,req => {
+    if (req.method === 'workspace.resolveLink') return {Path:file,Line:4,Column:2};
+  });
+  try {
+    await new Promise(resolve=>setImmediate(resolve));
+    h.vscode.Uri={joinPath:(_, ...parts)=>parts.join('/'),file:fsPath=>({fsPath})};
+    h.vscode.Position=class{constructor(line,character){this.line=line;this.character=character;}};
+    h.vscode.Range=class{constructor(start,end){this.start=start;this.end=end;}};
+    h.vscode.workspace.openTextDocument=async uri=>uri;
+    const opened=[];
+    h.vscode.window.showTextDocument=async (document,options)=>opened.push({document,options});
+    let receive;
+    const view={webview:{asWebviewUri:v=>v,cspSource:'test:',postMessage(){},onDidReceiveMessage:fn=>{receive=fn;}},onDidDispose(){}};
+    h.provider().chatId='chat-1';
+    h.provider().resolveWebviewView(view);
+    receive({type:'openWorkspaceLink',kind:'chat',id:'other-chat',target:'src/main.go:4:2'});
+    await new Promise(resolve=>setImmediate(resolve));
+    const request=h.requests.findLast(req=>req.method==='workspace.resolveLink');
+    assert.equal(request.params.id,'chat-1');
+    assert.equal(request.params.target,'src/main.go:4:2');
+    assert.equal(opened[0].document.fsPath,file);
+    assert.equal(opened[0].options.selection.start.line,3);
+    assert.equal(opened[0].options.selection.start.character,1);
+    assert.deepEqual(h.errors,[]);
+  } finally { h.close(); }
+});

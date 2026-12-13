@@ -21,11 +21,17 @@ func openPathInFileManager(dir string) error {
 	switch runtime.GOOS {
 	case "windows":
 		cmd = exec.Command("explorer", dir)
+	case "darwin":
+		cmd = exec.Command("open", "-a", "Finder", dir)
 	default:
 		cmd = exec.Command("xdg-open", dir)
 	}
+	return startPathOpener(cmd, dir)
+}
+
+func startPathOpener(cmd *exec.Cmd, path string) error {
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("%s %s: %w", cmd.Path, dir, err)
+		return fmt.Errorf("%s %s: %w", cmd.Path, path, err)
 	}
 	go func() { _ = cmd.Wait() }()
 	return nil

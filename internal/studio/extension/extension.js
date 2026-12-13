@@ -267,6 +267,26 @@ class ChatView {
           catch(error) { view.webview.postMessage({type:'assistantReply',id:data.requestId,error:error.message}); throw error; }
         },
         ready:() => { if (!workerID && view.visible) this.clearUnseen(); this.readyViews.add(view); this.notifyStatus(); this.render(); if(workerID) view.webview.postMessage({type:'navigate',page:'workers',workerID}); else if(this.requestedPage) { view.webview.postMessage({type:'navigate',page:this.requestedPage}); this.requestedPage = ''; } },
+        openWorkspaceLink:async () => {
+          const kind = data.kind === 'workers' ? 'workers' : 'chat';
+          if (workerID && kind !== 'workers') throw new Error('Link is outside this worker view');
+          const id = kind === 'workers' ? workerID || data.id : this.chatId;
+          const destination = await call('workspace.resolveLink',{
+            kind,id,target:data.target,task:data.task,attempt:data.attempt
+          });
+          const uri = vscode.Uri.file(destination.Path);
+          if (destination.Directory) {
+            await vscode.commands.executeCommand('revealFileInOS',uri);
+            return;
+          }
+          const options = {};
+          if (destination.Line > 0) {
+            const position = new vscode.Position(destination.Line-1,Math.max(0,destination.Column-1));
+            options.selection = new vscode.Range(position,position);
+          }
+          const document = await vscode.workspace.openTextDocument(uri);
+          await vscode.window.showTextDocument(document,options);
+        },
         send:() => this.send(data.text, data.useContext),
         updateConfig:() => configure(data.config),
         quickAction:() => this.quickAction(data.action),
