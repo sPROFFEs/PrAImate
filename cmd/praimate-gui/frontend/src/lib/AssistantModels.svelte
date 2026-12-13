@@ -93,10 +93,10 @@
               <p class="muted" id={'runtime-dependents-' + model.id}>Remove {dependents.map((item) => item.name).join(', ')} before removing this runtime.</p>
             {/if}
             <div class="actions">
-              <button class="btn" disabled={!!busy || !catalog.distribution_ready} on:click={() => ask('install', model)}>{#if voiceModelId && !voiceInstalled}Install for dictation{:else}{model.installed ? 'Repair package' : 'Install'}{/if}</button>
+              <button class="btn primary" disabled={!!busy || !catalog.distribution_ready} on:click={() => ask('install', model)}>{#if voiceModelId && !voiceInstalled}Install for dictation{:else}{model.installed ? 'Repair package' : 'Install'}{/if}</button>
               {#if model.installed}
                 <button class="btn" disabled={!!busy} on:click={() => operate('verify', model)}>Verify</button>
-                <button class="btn" disabled={!!busy || dependents.length > 0} aria-describedby={dependents.length ? 'runtime-dependents-' + model.id : undefined} on:click={() => ask('remove', model)}>Remove</button>
+                <button class="btn reject" disabled={!!busy || dependents.length > 0} aria-describedby={dependents.length ? 'runtime-dependents-' + model.id : undefined} on:click={() => ask('remove', model)}>Remove</button>
               {/if}
             </div>
           </article>
