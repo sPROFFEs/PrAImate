@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"path/filepath"
 	"strings"
 	"time"
@@ -350,6 +351,41 @@ func (a *App) CancelVoice() {
 		a.voiceCancel()
 	}
 }
+
+func (a *App) voicePackages(modelID string) (core.ManagedArtifact, error) {
+	catalog, err := a.core.ManagedArtifactCatalog()
+	if err != nil {
+		return core.ManagedArtifact{}, errors.New("Could not check the speech packages. Open Voice settings to review the installation.")
+	}
+	for _, model := range catalog.Items {
+		if model.ID != modelID || model.Kind != "speech" {
+			continue
+		}
+		var missing []string
+		if !model.Installed {
+			missing = append(missing, model.Name)
+		}
+		runtime := "whisper.cpp runtime"
+		for _, item := range catalog.Items {
+			if item.ArtifactID == model.RuntimeID {
+				runtime = item.Name
+				if item.Installed {
+					runtime = ""
+				}
+				break
+			}
+		}
+		if runtime != "" {
+			missing = append(missing, runtime)
+		}
+		if len(missing) > 0 {
+			return model, fmt.Errorf("Dictation needs %s. Open Voice settings and choose Install for dictation.", strings.Join(missing, " and "))
+		}
+		return model, nil
+	}
+	return core.ManagedArtifact{}, errors.New("Choose a supported Whisper model in Voice settings")
+}
+
 func (a *App) TranscribeVoice(encoded, contextJSON string) (voice.Result, error) {
 	if len(encoded) > ((voice.MaxAudioBytes+2)/3)*4 {
 		return voice.Result{}, errors.New("voice recording exceeds two minutes")
@@ -367,6 +403,10 @@ func (a *App) TranscribeVoice(encoded, contextJSON string) (voice.Result, error)
 	}
 	if !config.Voice.Enabled {
 		return voice.Result{}, errors.New("enable Voice Input in Assistant Settings first")
+	}
+	definition, err := a.voicePackages(config.Voice.ModelID)
+	if err != nil {
+		return voice.Result{}, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
@@ -386,16 +426,12 @@ func (a *App) TranscribeVoice(encoded, contextJSON string) (voice.Result, error)
 	speech := a.voiceService
 	a.assistantMu.Unlock()
 	defer func() { a.assistantMu.Lock(); a.voiceCancel = nil; a.assistantMu.Unlock() }()
-	var definition artifacts.Definition
-	for _, d := range artifacts.Catalog() {
-		if d.ID == config.Voice.ModelID {
-			definition = d
-			break
-		}
-	}
 	model, runtime, err := a.core.ManagedModelPaths(ctx, definition.ArtifactID)
+	if errors.Is(err, fs.ErrNotExist) {
+		return voice.Result{}, fmt.Errorf("Dictation needs %s and its speech runtime. Open Assistant & Voice → Voice and choose Install for dictation or Repair package.", definition.Name)
+	}
 	if err != nil {
-		return voice.Result{}, fmt.Errorf("install and verify the selected Whisper model/runtime first: %w", err)
+		return voice.Result{}, fmt.Errorf("Could not verify %s or its speech runtime. Open Voice settings and choose Verify.", definition.Name)
 	}
 	vocabulary := []string{}
 	if len(contextJSON) < 4096 {

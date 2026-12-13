@@ -185,8 +185,11 @@
       pageRevision.update((n) => n + 1)
       return
     }
+    // Chats consumes the requested ID on mount, including same-page jumps.
+    if ($activePage === 'chats' && $openChatId === c.ID) return
     openChatId.set(c.ID)
     activePage.set('chats')
+    pageRevision.update((n) => n + 1)
   }
 
   onMount(() => {

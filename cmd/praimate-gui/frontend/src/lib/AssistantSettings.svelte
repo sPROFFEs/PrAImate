@@ -67,8 +67,14 @@
       <label><input type="checkbox" bind:checked={config.voice.keep_loaded}> Keep Whisper loaded between recordings</label>
       <label><input type="checkbox" bind:checked={config.voice.auto_send}> Automatically send transcribed text</label>
       <p class="subtitle">Hold Dictate or the shortcut while a message field is focused. By default the transcript stays editable. Audio is processed locally, never stored; recordings stop after two minutes.</p>
-      <div data-voice-composer><h3>Test microphone</h3><p class="subtitle">Save and enable Voice Input first, then hold Dictate. The test transcript is never submitted.</p><VoiceButton context={{page:'settings'}} on:transcript={event => microphoneText = event.detail.text}/><textarea aria-label="Microphone test transcript" bind:value={microphoneText} rows="2" placeholder="Your test transcription appears here…"></textarea></div>
-      <AssistantModels />
+      <AssistantModels voiceModelId={config.voice.model_id} let:voiceInstalled>
+        <div data-voice-composer>
+          <h3>Test microphone</h3>
+          <p class="subtitle">Install the selected model, enable Voice Input and save, then hold Dictate. The test transcript is never submitted.</p>
+          <VoiceButton disabled={!voiceInstalled || !config.voice.enabled || config.voice.model_id !== $assistantConfig?.voice?.model_id} context={{page:'settings'}} on:transcript={event => microphoneText = event.detail.text}/>
+          <textarea aria-label="Microphone test transcript" bind:value={microphoneText} rows="2" placeholder="Your test transcription appears here…"></textarea>
+        </div>
+      </AssistantModels>
     {:else if tab === 'permissions'}
       <div class="tabs"><button class="btn sm" on:click={() => preset('read-only')}>Read Only</button><button class="btn sm" on:click={() => preset('standard')}>Standard</button><button class="btn sm" on:click={() => preset('full')}>Full</button></div>
       <p class="subtitle">These permissions are independent of Agents and Workers. System commands, network and files remain denied in every preset; configure them explicitly.</p>

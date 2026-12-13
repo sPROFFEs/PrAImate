@@ -24,6 +24,13 @@ func (a *App) BeginVoiceCapture() (VoiceCaptureSession, error) {
 	if !config.Voice.Enabled {
 		return VoiceCaptureSession{}, errors.New("enable Voice Input first")
 	}
+	if _, err := a.voicePackages(config.Voice.ModelID); err != nil {
+		return VoiceCaptureSession{}, err
+	}
+	return a.beginVoiceCapture()
+}
+
+func (a *App) beginVoiceCapture() (VoiceCaptureSession, error) {
 	a.assistantMu.Lock()
 	if a.assistantClosed {
 		a.assistantMu.Unlock()
