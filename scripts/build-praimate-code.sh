@@ -186,6 +186,12 @@ case "$BASELINE:$GOARCH" in
 esac
 
 echo "→ building standalone binary ($COMPILE_TARGET)"
+if [ "$NATIVE_GOOS" = "windows" ]; then
+  # Resolve the same Python used above for the manifest, rather than asking
+  # Bun's Windows shell to resolve Git Bash aliases or shims.
+  PRAIMATE_BUILD_PYTHON="$(python3 -c 'import sys; print(sys.executable)' | tr -d '\r')"
+  export PRAIMATE_BUILD_PYTHON
+fi
 # The upstream builder verifies the versioned Bun runtime's archive hash.
 ( cd "$SRC/packages/cli" && BUN_COMPILE_RELEASE="bun-v$bun_version" OPENCODE_TARGET="$COMPILE_TARGET" bun run build --skip-install )
 BUILT="$SRC/packages/cli/dist/cli-$COMPILE_TARGET/bin/opencode$EXT"

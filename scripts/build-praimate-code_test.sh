@@ -30,6 +30,10 @@ case "$1" in
     ;;
   run)
     test "$BUN_COMPILE_RELEASE" = "bun-v$PRAIMATE_TEST_BUN_VERSION"
+    if [ "${PRAIMATE_TEST_CRLF:-0}" = 1 ]; then
+      test "$PRAIMATE_BUILD_PYTHON" = "$(python3 -c 'import sys; print(sys.executable)')"
+      grep -Fq 'await $`${python} -m zipfile -e ${archive} ${cache}`' script/build.ts
+    fi
     grep -q 'praimate:host-tls' src/server-process.ts
     grep -Fq '<text selectable={false}>' ../tui/src/routes/home.tsx
     target="$OPENCODE_TARGET"
