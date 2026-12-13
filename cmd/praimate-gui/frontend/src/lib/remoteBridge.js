@@ -2,6 +2,7 @@ import { RemoteClient } from './remoteClient.js'
 import { remoteTerminal } from './remoteTerminal.js'
 import { remoteStudio } from './remoteStudio.js'
 import { restoreRemoteRoute } from './remoteNavigation.js'
+import { voicePackages } from './voicePackages.js'
 
 function bytesToBase64(bytes) { let text = ''; for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode(...bytes.subarray(i, i + 0x8000)); return btoa(text) }
 function base64Bytes(text) { return Uint8Array.from(atob(text || ''), char => char.charCodeAt(0)) }
@@ -129,7 +130,18 @@ export async function installRemoteBridge(token, options = {}) {
     StudioGetEditorPreferences: nativeStudioPreferences,
     StudioSaveEditorPreferences: nativeStudioPreferences,
     SaveStudioConfig: studio.saveConfig,
-    BeginVoiceCapture: () => ({native:false,id:'client-capture'}), EndVoiceCapture: () => true,
+    BeginVoiceCapture: async () => {
+      const [config, catalogue] = await Promise.all([
+        client.call('api.AssistantConfig', []),
+        client.call('api.AssistantArtifactCatalog', []),
+      ])
+      if (!config.voice?.enabled) throw new Error('Enable Voice Input first.')
+      const speech = voicePackages(catalogue.items, config.voice.model_id)
+      if (!speech) throw new Error('Choose a supported Whisper model in Voice settings.')
+      if (speech.missing.length) throw new Error(`Dictation needs ${speech.missing.join(' and ')}. Open Voice settings and choose Install for dictation.`)
+      return {native:false,id:'client-capture'}
+    },
+    EndVoiceCapture: () => true,
     FinishNativeVoiceCapture: () => { throw new Error('Capture microphone audio on this device before sending it for transcription') },
     InitializeDatabasePassword: () => { throw new Error('Initialize the server database from its console; use Change database password to rotate it remotely') },
     UnlockDatabase: () => ({unlocked:true}),

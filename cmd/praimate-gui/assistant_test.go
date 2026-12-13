@@ -23,22 +23,16 @@ func TestAssistantVoiceCaptureLeaseIsolation(t *testing.T) {
 	if _, err := app.BeginVoiceCapture(); err == nil {
 		t.Fatal("disabled voice accepted capture")
 	}
-	config := assistant.DefaultConfig()
-	config.Voice.Enabled = true
-	raw, _ := json.Marshal(config)
-	if err := app.core.SetSetting(context.Background(), core.ScopeGUI, assistantConfigKey, raw); err != nil {
-		t.Fatal(err)
-	}
-	first, err := app.BeginVoiceCapture()
+	first, err := app.beginVoiceCapture()
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(app.CancelVoice)
-	if _, err := app.BeginVoiceCapture(); err == nil {
+	if _, err := app.beginVoiceCapture(); err == nil {
 		t.Fatal("overlapping capture accepted")
 	}
 	app.EndVoiceCapture(first.ID)
-	second, err := app.BeginVoiceCapture()
+	second, err := app.beginVoiceCapture()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,8 +42,25 @@ func TestAssistantVoiceCaptureLeaseIsolation(t *testing.T) {
 	}
 	app.EndVoiceCapture(second.ID)
 	app.assistantClosed = true
-	if _, err := app.BeginVoiceCapture(); err == nil {
+	if _, err := app.beginVoiceCapture(); err == nil {
 		t.Fatal("capture started after shutdown")
+	}
+}
+
+func TestAssistantVoiceCaptureRejectsMissingSelectedPackages(t *testing.T) {
+	app := assistantAppFixture(t)
+	config := assistant.DefaultConfig()
+	config.Voice.Enabled = true
+	config.Voice.ModelID = "whisper-base"
+	raw, _ := json.Marshal(config)
+	if err := app.SaveAssistantConfig(string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.BeginVoiceCapture(); err == nil || !strings.Contains(err.Error(), "Whisper Base") || !strings.Contains(err.Error(), "Install for dictation") {
+		t.Fatalf("expected actionable error before capture, got %v", err)
+	}
+	if app.voiceCaptureGeneration != 0 || app.voiceCaptureTimer != nil {
+		t.Fatal("missing speech packages opened the microphone")
 	}
 }
 

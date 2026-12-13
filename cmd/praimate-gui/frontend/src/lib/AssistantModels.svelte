@@ -2,6 +2,8 @@
   import { onMount, onDestroy } from 'svelte'
   import { api } from './api.js'
   import { showConfirm } from './stores.js'
+  import { voicePackages } from './voicePackages.js'
+  export let voiceModelId = ''
   let catalog = null
   let busy = ''
   let progress = null
@@ -11,6 +13,8 @@
   let poll = null
   let unsubscribe = () => {}
   const groups = [ ['assistant', 'Assistant models'], ['speech', 'Voice models'], ['runtime', 'Inference runtimes'] ]
+  $: speech = catalog && voiceModelId ? voicePackages(catalog.items, voiceModelId) : null
+  $: voiceInstalled = !!speech && speech.missing.length === 0
   const size = (bytes) => bytes ? `${Math.round(bytes / 1048576)} MiB` : 'Size available in the release catalog'
   async function refresh() {
     catalog = await api.assistantArtifactCatalog()
@@ -48,8 +52,10 @@
 </script>
 
 <section class="assistant-models" aria-labelledby="assistant-models-title">
-  <h2 id="assistant-models-title">Assistant &amp; Voice · Local models</h2>
-  <p class="muted">Choose the models you want to install. Models stay on this device; installing a package does not enable the Assistant or microphone.</p>
+  <h2 id="assistant-models-title">{voiceModelId ? 'Dictation setup' : 'Assistant & Voice · Local models'}</h2>
+  {#if !voiceModelId}
+    <p class="muted">Choose the models you want to install. Models stay on this device; installing a package does not enable the Assistant or microphone.</p>
+  {/if}
   {#if error}<div class="banner" role="alert">{error}</div>{/if}
   {#if notice}<div class="card status" role="status">{notice}</div>{/if}
   {#if !catalog}<p class="muted">Loading model catalog…</p>
@@ -63,17 +69,35 @@
         <button class="btn" on:click={cancel}>Cancel installation</button>
       </div>
     {/if}
-    {#each groups as [kind, title]}
-      <h3>{title}</h3>
+    {#if voiceModelId}
+      <p class="muted" role="status">
+        {#if !speech}
+          The selected speech model is unavailable.
+        {:else if voiceInstalled}
+          {speech.model.name} and its speech runtime are installed.
+        {:else}
+          Dictation requires {speech.missing.join(' and ')}. Choose Install for dictation to set up the missing packages.
+        {/if}
+      </p>
+    {/if}
+    {#each (voiceModelId ? [['speech', 'Voice models']] : groups) as [kind, title]}
+      {#if !voiceModelId}<h3>{title}</h3>{/if}
       <div class="model-grid">
-        {#each catalog.items.filter((model) => model.kind === kind) as model}
+        {#each catalog.items.filter((model) => model.kind === kind && (!voiceModelId || model.id === voiceModelId)) as model}
+          {@const dependents = model.kind === 'runtime' ? catalog.items.filter((item) => item.installed && item.runtime_id === model.artifact_id) : []}
           <article class="card model">
             <div class="model-heading"><strong>{model.name}</strong>{#if model.installed}<span class="pill ok">Installed</span>{/if}</div>
             <p class="muted">{model.description}</p>
             <p class="muted">{size(model.approximate_bytes)}{#if model.default_context} · {model.default_context} context{/if}</p>
+            {#if model.installed && dependents.length}
+              <p class="muted" id={'runtime-dependents-' + model.id}>Remove {dependents.map((item) => item.name).join(', ')} before removing this runtime.</p>
+            {/if}
             <div class="actions">
-              <button class="btn" disabled={!!busy || !catalog.distribution_ready} on:click={() => ask('install', model)}>{model.installed ? 'Repair package' : 'Install'}</button>
-              {#if model.installed}<button class="btn" disabled={!!busy} on:click={() => operate('verify', model)}>Verify</button><button class="btn" disabled={!!busy} on:click={() => ask('remove', model)}>Remove</button>{/if}
+              <button class="btn" disabled={!!busy || !catalog.distribution_ready} on:click={() => ask('install', model)}>{#if voiceModelId && !voiceInstalled}Install for dictation{:else}{model.installed ? 'Repair package' : 'Install'}{/if}</button>
+              {#if model.installed}
+                <button class="btn" disabled={!!busy} on:click={() => operate('verify', model)}>Verify</button>
+                <button class="btn" disabled={!!busy || dependents.length > 0} aria-describedby={dependents.length ? 'runtime-dependents-' + model.id : undefined} on:click={() => ask('remove', model)}>Remove</button>
+              {/if}
             </div>
           </article>
         {/each}
@@ -81,6 +105,7 @@
     {/each}
   {/if}
 </section>
+<slot {voiceInstalled} />
 
 <style>
   .assistant-models { margin: 28px 0; }

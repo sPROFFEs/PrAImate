@@ -20,7 +20,8 @@ test('local managed Server uses native dialogs and windows with the remote works
   globalThis.location = { hash: '', origin: 'https://server.example' }
   t.after(() => { globalThis.window = oldWindow; globalThis.location = oldLocation })
 
-  const methods = ['projects.validate', 'api.ListChats', 'terminals.claim']
+  const methods = ['projects.validate', 'api.ListChats', 'terminals.claim', 'api.AssistantConfig', 'api.AssistantArtifactCatalog']
+  const base = {id:'whisper-base', kind:'speech', name:'Whisper Base', artifact_id:'base', runtime_id:'whisper', installed:false}
   const respond = data => new Response(JSON.stringify(data))
   const fetchImpl = async (url, options) => {
     switch (new URL(url).pathname) {
@@ -32,6 +33,11 @@ test('local managed Server uses native dialogs and windows with the remote works
         const { method, params } = JSON.parse(options.body)
         calls.push([method, ...params])
         if (method === 'api.ListChats') return respond({ result: [{ ID: 'studio-1', WorkspacePath: '/srv/project' }] })
+        if (method === 'api.AssistantConfig') return respond({ result: {voice:{enabled:true,model_id:'whisper-base'}} })
+        if (method === 'api.AssistantArtifactCatalog') return respond({ result: {items:[
+          base, {kind:'speech', id:'whisper-small', installed:true},
+          {artifact_id:'whisper', kind:'runtime', installed:true},
+        ]} })
         return respond({ result: params[0] })
       }
       default: assert.fail(`Unexpected request ${url}`)
@@ -58,4 +64,7 @@ test('local managed Server uses native dialogs and windows with the remote works
     ['projects.validate', '/srv/project'],
     ['window', { workspace: '/srv/project', chat: 'studio-1' }],
   ])
+  await assert.rejects(app.BeginVoiceCapture(), /Dictation needs Whisper Base/)
+  base.installed = true
+  assert.deepEqual(await app.BeginVoiceCapture(), {native:false,id:'client-capture'})
 })
