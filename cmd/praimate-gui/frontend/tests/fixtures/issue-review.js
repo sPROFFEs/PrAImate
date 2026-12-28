@@ -10,7 +10,7 @@ import { openChatId } from '../../src/lib/stores.js'
 const calls=[]
 const data={ListChats:[],ListAgents:[],ListCLIs:[{id:'codex',available:true}],LocalLLMModels:{configured:false},ListCLIModels:[],MCPServers:[{id:'docs-id',name:'Documentation endpoint',enabled:true},{id:'disabled',name:'Disabled endpoint',enabled:false}],PreflightExecution:{ok:true,issues:[]},PrepareStudioChat:'created-chat',PickFolder:'/project'}
 Object.assign(data,{StudioGetStatus:{state:'installed',version:'1.3.6',binaryPath:'/editor/codium'},StudioListRecentProjects:['/project'],StudioGetEditorPreferences:{extensionsDirectory:'',managedDirectory:'/managed/extensions'}})
-window.go={main:{App:new Proxy({},{get(_,method){return async(...args)=>{calls.push({method,args});if(method==='StudioSaveEditorPreferences'){data.StudioGetEditorPreferences.extensionsDirectory=args[0];return structuredClone(data.StudioGetEditorPreferences)}if(typeof data[method]==='function')return data[method](...args);return method in data?structuredClone(data[method]):[]}}})}}
+window.go={main:{App:new Proxy({},{get(_,method){return async(...args)=>{calls.push({method,args});if(method==='ListSessionPage')return {rows:structuredClone(data.ListChats)};if(method==='SessionByID')return structuredClone(data.ListChats.find(c=>c.ID===args[0]));if(method==='StudioSaveEditorPreferences'){data.StudioGetEditorPreferences.extensionsDirectory=args[0];return structuredClone(data.StudioGetEditorPreferences)}if(typeof data[method]==='function')return data[method](...args);return method in data?structuredClone(data[method]):[]}}})}}
 const listeners = new Map()
 window.runtime = {
   EventsOn(name, handler) {

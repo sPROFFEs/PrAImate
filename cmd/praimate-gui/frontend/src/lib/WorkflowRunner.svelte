@@ -1,4 +1,6 @@
 <script>
+  import { transcript } from './transcript.js'
+  import HistoryControls from './HistoryControls.svelte'
   import { createEventDispatcher, onDestroy, onMount } from 'svelte'
   import { api, onTurn, onWorkflowStream, onChatStream } from './api.js'
   import { renderMarkdown } from './markdown.js'
@@ -27,6 +29,7 @@
   let turns = []
   let result = null
   let workflowStream = null
+  const timeline = transcript(api)
   let runConversation = []
   let runDraft = ''
   let runChatSending = false
@@ -226,7 +229,7 @@
         ? await api.runAllWorkflowsTracked(executionID, agent.id, cli, local.model, runCwd, inputsByWorkflow, local.endpoint, local.localModel, runTools)
         : await api.runWorkflowTracked(executionID, agent.id, workflow.name, cli, local.model, runCwd, inputs, local.endpoint, local.localModel, runTools)
       if (result?.chat_id && !disposed) {
-        runConversation = (await api.chatMessages(result.chat_id).catch(() => [])) || []
+        runConversation = (await timeline.load(result.chat_id).catch(() => [])) || []
         unsubscribeRunChat()
         unsubscribeRunChat = onChatStream(handleRunChatStream)
       }
@@ -250,7 +253,7 @@
     runDraft = ''
     try {
       await api.sendChatStream(result.chat_id, text, [])
-      runConversation = (await api.chatMessages(result.chat_id)) || runConversation
+      runConversation = (await timeline.load(result.chat_id)) || runConversation
     } catch (e) {
       error = String(e)
       runConversation = runConversation.filter((m) => !m._pending)
@@ -355,6 +358,7 @@
     {#if error}<div class="banner">{error}</div>{/if}
     {#if result.error}<div class="banner">{result.error}</div>{/if}
     {#if runConversation.length}
+      <HistoryControls history={timeline} chatID={result.chat_id} thread={null} bind:messages={runConversation} bind:error disabled={runChatSending} />
       {#each runConversation as m}
         <div class={'msg ' + (m.Role === 'user' ? 'user' : 'assistant') + (m._pending ? ' pending' : '')}>
           <div class="who">{m.Role === 'user' ? 'you' : 'assistant'}</div>

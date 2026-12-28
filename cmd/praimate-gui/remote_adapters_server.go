@@ -209,7 +209,7 @@ func (a *App) remoteWriteTerminal(ctx context.Context, id, data string) error {
 	if err != nil {
 		return err
 	}
-	return a.terms.write(id, bytes)
+	return a.writeTerminalInput(id, bytes)
 }
 func (a *App) remoteResizeTerminal(ctx context.Context, id string, cols, rows int) error {
 	if cols < 1 || cols > 4096 || rows < 1 || rows > 2048 {

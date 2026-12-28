@@ -1,4 +1,6 @@
 <script>
+  import { transcript } from '../lib/transcript.js'
+  import HistoryControls from '../lib/HistoryControls.svelte'
   import { shouldSendMessage } from '../lib/composerKeyboard.js'
   import { isWorkerRun } from '../lib/workerActivity.js'
   import VoiceButton from '../lib/VoiceButton.svelte'
@@ -206,14 +208,15 @@
   let modelSuggestions = []
   let modelLoading = false
   let modelLoadSeq = 0
+  const timeline = transcript(api)
   let messages = []
   let draft = ''
   let sending = false
   let ownTurn = false
   let sharedApprovals = !!window.praimateRemote
   const remoteUnsubs=[]
-  const remoteSync=window.praimateRemote?createRemoteChatSync({api,chatID:()=>helperChatId,ownsTurn:()=>ownTurn,role:()=>window.praimateRemote.status.identity.role,approvalIDs:()=>[helperChatId,managedRunBusy?selectedRun?.id:''],apply:next=>{
-    if(next.messages!==undefined)messages=next.messages
+  const remoteSync=window.praimateRemote?createRemoteChatSync({api,readMessages:id=>timeline.load(id),chatID:()=>helperChatId,ownsTurn:()=>ownTurn,role:()=>window.praimateRemote.status.identity.role,approvalIDs:()=>[helperChatId,managedRunBusy?selectedRun?.id:''],apply:next=>{
+    if(next.messages)messages=next.messages
     if(next.sending!==undefined){sending=next.sending;if(!sending)stream=null}
     if(next.approvals!==undefined)approvals=next.approvals
   },onError:e=>error=String(e)}):null
@@ -516,6 +519,7 @@
     if (!agentId || disposed) return
     if (helperChatId) {
       try { await api.deleteChat(helperChatId) } catch {}
+      timeline.reset()
       helperChatId = ''
       messages = []
     }
@@ -824,7 +828,7 @@
       const before = def?.ref?.getValue() ?? def?.content ?? ''
       if (agentId && def) await api.writeAgentYAMLDraftToDisk(agentId, helperCwd, before)
       await api.sendChatStream(helperChatId, text, [])
-      messages = (await api.chatMessages(helperChatId)) || messages
+      messages = (await timeline.load(helperChatId)) || messages
       // Pull a successful tool edit straight back into the editor. Keep it
       // dirty until “Save agent” validates and commits it to the DB.
       if (agentId && def) {
@@ -1407,6 +1411,7 @@
       <button class="btn sm" title="Choose the folder where praimate-code reads and writes ./agent.yaml" on:click={chooseHelperCwd}>Folder…</button>
     </div>
     {#if modelLoading}<div class="hint" style="padding:0 2px 6px">Loading models...</div>{/if}
+    <HistoryControls history={timeline} chatID={helperChatId} thread={threadEl} bind:messages bind:error disabled={sending} />
     <div class="thread" bind:this={threadEl}>
       {#if messages.length === 0 && !sending}<div class="hint">Ask me to draft instructions, suggest workflows, pick CLIs/tools, or review your YAML — or right-click a selection in the editor. I'm not saved to the agent.</div>{/if}
       {#each messages as m}

@@ -26,12 +26,14 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/aymanbagabas/go-pty"
 	"github.com/sPROFFEs/PrAImate/internal/core"
 )
 
 type termSession struct {
+	lastInput    time.Time
 	id           string
 	chatID       string // empty for terminals not bound to a chat row
 	cwd          string
@@ -127,6 +129,11 @@ func (tm *termManager) bindChat(id, chatID string) error {
 	}
 	if strings.TrimSpace(chatID) == "" {
 		return fmt.Errorf("chat id is required")
+	}
+	for _, other := range tm.sessions {
+		if other.chatID == chatID {
+			return fmt.Errorf("this session already has a running terminal")
+		}
 	}
 	s.chatID = chatID
 	return nil

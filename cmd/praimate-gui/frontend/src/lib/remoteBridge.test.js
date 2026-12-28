@@ -20,7 +20,7 @@ test('local managed Server uses native dialogs and windows with the remote works
   globalThis.location = { hash: '', origin: 'https://server.example' }
   t.after(() => { globalThis.window = oldWindow; globalThis.location = oldLocation })
 
-  const methods = ['projects.validate', 'api.ListChats', 'terminals.claim', 'api.AssistantConfig', 'api.AssistantArtifactCatalog']
+  const methods = ['projects.validate', 'api.SessionByID', 'terminals.claim', 'api.AssistantConfig', 'api.AssistantArtifactCatalog']
   const base = {id:'whisper-base', kind:'speech', name:'Whisper Base', artifact_id:'base', runtime_id:'whisper', installed:false}
   const respond = data => new Response(JSON.stringify(data))
   const fetchImpl = async (url, options) => {
@@ -32,7 +32,7 @@ test('local managed Server uses native dialogs and windows with the remote works
       case '/v1/call': {
         const { method, params } = JSON.parse(options.body)
         calls.push([method, ...params])
-        if (method === 'api.ListChats') return respond({ result: [{ ID: 'studio-1', WorkspacePath: '/srv/project' }] })
+        if (method === 'api.SessionByID') return respond({ result: { ID: 'studio-1', WorkspacePath: '/srv/project' } })
         if (method === 'api.AssistantConfig') return respond({ result: {voice:{enabled:true,model_id:'whisper-base'}} })
         if (method === 'api.AssistantArtifactCatalog') return respond({ result: {items:[
           base, {kind:'speech', id:'whisper-small', installed:true},
@@ -46,6 +46,12 @@ test('local managed Server uses native dialogs and windows with the remote works
 
   await installRemoteBridge('native-owner', { fetchImpl })
   const app = window.go.main.App
+  let reconnects = 0, updates = 0
+  window.runtime.EventsOn('praimate:detached-connected', () => reconnects++)
+  window.runtime.EventsOn('praimate:worker-update', () => updates++)
+  await window.praimateRemote.client.onEvent({ name:'praimate:worker-update', payload:{id:'workers-1'} })
+  assert.equal(updates, 1)
+  assert.equal(reconnects, 0)
   assert.equal(await app.PickFolder(), '/srv/chats')
   assert.equal(await app.PickProjectFolder(), '/srv/code')
   assert.equal(await app.PickToolPackage(), '/srv/verified-tool.tar.gz')
@@ -60,7 +66,7 @@ test('local managed Server uses native dialogs and windows with the remote works
     ['terminals.claim', 'term-1', false],
     ['window', { page: 'code', terminal: 'term-1' }],
     ['window', { page: 'workers', worker: 'workers-1' }],
-    ['api.ListChats'],
+    ['api.SessionByID', 'studio-1'],
     ['projects.validate', '/srv/project'],
     ['window', { workspace: '/srv/project', chat: 'studio-1' }],
   ])

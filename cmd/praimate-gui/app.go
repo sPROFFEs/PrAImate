@@ -39,6 +39,7 @@ import (
 // App carries the shared Core plus the Wails context used for dialogs
 // and event emission.
 type App struct {
+	codeSessionMu    sync.Mutex
 	ctx              context.Context
 	st               *store.Store
 	core             *core.Core
@@ -294,6 +295,9 @@ func (a *App) initializeUnlockedStore(ctx context.Context, st *store.Store) erro
 	a.st = st
 	a.core = c
 	a.workers = orchestrator.NewManager(c, ctx)
+	if !a.headless && editorFolder == "" {
+		a.watchWorkerActivity()
+	}
 	if config, err := a.AssistantConfig(); err == nil && config.Enabled && config.StartWithApp {
 		go func() { _ = a.AssistantHealth() }()
 	}
@@ -592,7 +596,7 @@ func (a *App) WriteTerminal(id, b64 string) error {
 	if err != nil {
 		return fmt.Errorf("decode terminal input: %w", err)
 	}
-	return a.terms.write(id, data)
+	return a.writeTerminalInput(id, data)
 }
 
 func (a *App) ResizeTerminal(id string, cols, rows int) error {
@@ -770,6 +774,11 @@ func (a *App) ChatMessages(chatID string) ([]core.Message, error) {
 }
 
 func (a *App) DeleteChat(chatID string) error {
+	a.codeSessionMu.Lock()
+	defer a.codeSessionMu.Unlock()
+	if a.terms != nil && a.terms.forChat(chatID) != "" {
+		return fmt.Errorf("stop the running terminal before deleting this session")
+	}
 	c, err := a.requireCore()
 	if err != nil {
 		return err
@@ -777,6 +786,7 @@ func (a *App) DeleteChat(chatID string) error {
 	if err := c.DeleteChat(a.ctx, chatID); err != nil {
 		return err
 	}
+	a.sessionsChanged()
 	return nil
 }
 
@@ -1526,5 +1536,9 @@ func (a *App) RenameChat(chatID, newTitle string) error {
 	if err != nil {
 		return err
 	}
-	return c.RenameChat(a.ctx, chatID, newTitle)
+	err = c.RenameChat(a.ctx, chatID, newTitle)
+	if err == nil {
+		a.sessionsChanged()
+	}
+	return err
 }

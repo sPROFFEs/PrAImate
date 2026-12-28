@@ -190,7 +190,7 @@ func safeEvent(name string) bool {
 		return true
 	}
 	switch name {
-	case "praimate:chat-stream", "praimate:chat-finished", "praimate:approval", "praimate:approval-resolved", "praimate:managed-run", "praimate:turn", "praimate:workflow-stream", "praimate:requirements", "praimate:install", "praimate:worker-update", "praimate:editor-fs", "assistant:event", "assistant:navigate", "assistant:appearance", "assistant:artifact-progress", "voice:state", "praimate:terminal-control":
+	case "praimate:sessions-changed", "praimate:chat-stream", "praimate:chat-finished", "praimate:approval", "praimate:approval-resolved", "praimate:managed-run", "praimate:turn", "praimate:workflow-stream", "praimate:requirements", "praimate:install", "praimate:worker-update", "praimate:editor-fs", "assistant:event", "assistant:navigate", "assistant:appearance", "assistant:artifact-progress", "voice:state", "praimate:terminal-control":
 		return true
 	}
 	return false

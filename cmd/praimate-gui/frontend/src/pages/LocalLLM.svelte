@@ -15,6 +15,10 @@
   let notice = ''
   let testing = false
   let saving = false
+  let changingHost = false
+  $: busy = saving || changingHost || !!applyBusy
+  $: savedEndpoint = hosts.find(host => host.id === activeHost.id)?.endpoint
+  $: needsSave = activeHost.draft || activeHost.endpoint !== savedEndpoint || !!activeHost.apiKey || activeHost.removeApiKey
   let models = null
   let selectedModels = new Set()
   let applyBusy = ''
@@ -153,6 +157,7 @@
   }
 
   async function save() {
+    if (busy) return
     saving = true
     error = ''
     try {
@@ -164,7 +169,8 @@
       activeHost.removeApiKey = false
       showChangeKey = false
       await load()
-      notice = `Host "${activeHost.name}" saved.`
+      notice = `Host "${host.name}" saved.`
+      return true
     } catch (e) {
       error = String(e)
     } finally {
@@ -180,8 +186,7 @@
     if (!ok) return
     activeHost.apiKey = ''
     activeHost.removeApiKey = true
-    await save()
-    notice = 'API Key removed.'
+    if (await save()) notice = 'API Key removed.'
   }
 
   async function deleteCurrentHost() {
@@ -201,6 +206,7 @@
       notice = 'Draft discarded.'
       return
     }
+    changingHost = true
     try {
       await api.deleteLocalHost(id)
       if (selectedHostId === id) selectedHostId = ''
@@ -208,17 +214,18 @@
       notice = 'Host deleted.'
     } catch (e) {
       error = String(e)
-    }
+    } finally { changingHost = false }
   }
 
   async function makeDefaultHost() {
+    changingHost = true
     try {
       await api.setDefaultLocalHost(activeHost.id)
       await load()
       notice = `"${activeHost.name}" is now the default host.`
     } catch (e) {
       error = String(e)
-    }
+    } finally { changingHost = false }
   }
 
   async function refreshAppliedModels() {
@@ -233,12 +240,14 @@
       error = 'Please select at least one model to apply.'
       return
     }
+    if (busy || needsSave) return
+    const hostID = activeHost.id
     applyBusy = cli
     error = ''
     try {
       const list = Array.from(selectedModels)
-      notice = await api.applyModelsToCLI(cli, activeHost.id, list)
-      if (cli === 'praimate-cli') {
+      notice = await api.applyModelsToCLI(cli, hostID, list)
+      if (cli === 'praimate-cli' && activeHost.id === hostID) {
         activeHost.nativeModels = [...new Set([...(activeHost.nativeModels || []), ...list])]
         hosts = hosts.map(h => h.id === activeHost.id ? { ...h, nativeModels: activeHost.nativeModels } : h)
       }
@@ -287,17 +296,17 @@
 <div class="host-tabs-bar">
   <div class="host-tabs">
     {#each hosts as h (h.id)}
-      <button class="host-tab" class:active={h.id === selectedHostId} on:click={() => selectHost(h.id)}>
+      <button class="host-tab" disabled={busy || h.id === selectedHostId} class:active={h.id === selectedHostId} on:click={() => selectHost(h.id)}>
         <span>{h.name || h.endpoint}</span>
         {#if h.isDefault}<span class="pill sm ok" style="margin-left:6px; font-size:10px">Default</span>{/if}
       </button>
     {/each}
   </div>
-  <button class="btn sm" on:click={addNewHost}>+ Add Host</button>
+  <button class="btn sm" on:click={addNewHost} disabled={busy}>+ Add Host</button>
 </div>
 
 <!-- Active Host Card -->
-<div class="card">
+<fieldset class="card host-settings" disabled={busy}>
   <div class="row" style="align-items: center; justify-content: space-between; margin-bottom: 12px">
     <div class="card-title" style="margin:0">Host Settings — {activeHost.name}</div>
     <div class="row" style="gap:6px">
@@ -314,7 +323,7 @@
   <input id="local-llm-name" class="field" bind:value={activeHost.name} placeholder="e.g. Local Ollama, GPU Server, Mac Studio" />
 
   <label class="lbl" for="local-llm-endpoint" style="margin-top:10px">Endpoint URL</label>
-  <input id="local-llm-endpoint" class="field mono" bind:value={activeHost.endpoint} placeholder="http://127.0.0.1:11434" />
+  <input id="local-llm-endpoint" class="field mono" bind:value={activeHost.endpoint} on:input={() => { models = null; selectedModels = new Set(); notice = '' }} placeholder="http://127.0.0.1:11434" />
   {#if trustedEndpoint && trustedEndpoint === activeHost.endpoint}<p class="hint">Custom certificate trust is enabled for this HTTPS host. Restart existing CLI terminals after changing trust. <button class="btn sm" on:click={removeCertificateException}>Remove certificate exception</button></p>{/if}
   {#if activeHost.endpoint.trim().startsWith('https://')}
     <details><summary>Private certificate authority</summary><p class="hint">If your server uses an internal CA, paste its public root CA certificate (and intermediates if needed). Changes apply to new CLI processes.</p><label class="lbl" for="local-ca">Public CA certificate bundle (PEM)</label><textarea id="local-ca" class="field mono" rows="5" bind:value={caPEM} placeholder="-----BEGIN CERTIFICATE-----"></textarea><button class="btn sm" disabled={!caPEM.trim()} on:click={importCA}>Review & trust CA</button></details>
@@ -393,7 +402,7 @@
     <button class="btn action-btn" on:click={test} disabled={testing || !activeHost.endpoint}>{testing ? 'Probing…' : 'Test connection'}</button>
     <button class="btn primary action-btn" on:click={save} disabled={saving}>{saving ? 'Saving…' : 'Save Host'}</button>
   </div>
-</div>
+</fieldset>
 
 <!-- Probed Models Card with Checkboxes -->
 {#if models !== null}
@@ -401,7 +410,7 @@
     <div class="row" style="align-items:center; justify-content:space-between; margin-bottom:10px">
       <div>
         <strong style="font-size:14px">{models.length} model(s) detected on {activeHost.name}</strong>
-        <div class="card-sub">{activeHost.draft ? 'Save this host before registering its models in a CLI.' : 'Select the models you want to make available to your CLIs.'}</div>
+        <div class="card-sub">{needsSave ? 'Save this host before registering its models in a CLI.' : 'Select the models you want to make available to your CLIs.'}</div>
       </div>
       <div class="row" style="gap:6px">
         <button class="btn sm" on:click={() => selectAllModels(true)}>Select All</button>
@@ -422,13 +431,13 @@
       </div>
 
       <div class="row" style="margin-top:16px; flex-wrap:wrap; gap:10px; align-items:center">
-        <button class="btn primary" on:click={() => applySelectedModels('praimate-cli')} disabled={activeHost.draft || !!applyBusy || !selectedModels.size}>
+        <button class="btn primary" on:click={() => applySelectedModels('praimate-cli')} disabled={needsSave || busy || !selectedModels.size}>
           {applyBusy === 'praimate-cli' ? 'Applying…' : `Apply ${selectedModels.size} model(s) to PrAImate CLI`}
         </button>
-        <button class="btn" on:click={() => applySelectedModels('opencode')} disabled={activeHost.draft || !!applyBusy || !selectedModels.size}>
+        <button class="btn" on:click={() => applySelectedModels('opencode')} disabled={needsSave || busy || !selectedModels.size}>
           {applyBusy === 'opencode' ? 'Applying…' : `Apply ${selectedModels.size} model(s) to OpenCode / PrAImate Code`}
         </button>
-        <button class="btn" on:click={() => applySelectedModels('openclaude')} disabled={activeHost.draft || !!applyBusy || !selectedModels.size}>
+        <button class="btn" on:click={() => applySelectedModels('openclaude')} disabled={needsSave || busy || !selectedModels.size}>
           {applyBusy === 'openclaude' ? 'Applying…' : `Apply to OpenClaude`}
         </button>
       </div>
@@ -470,7 +479,7 @@
                 <span class="pill sm ok" style="font-size:10px">{cliLabel}</span>
               </div>
             </div>
-            <button class="btn sm danger" on:click={() => removeAppliedModel(item)} disabled={applyBusy === removalKey} title="Remove this model from CLI configuration">
+            <button class="btn sm danger" on:click={() => removeAppliedModel(item)} disabled={busy} title="Remove this model from CLI configuration">
               {applyBusy === removalKey ? '…' : '×'}
             </button>
           </div>
@@ -481,6 +490,7 @@
 </div>
 
 <style>
+  .host-settings { min-width:0; margin-inline:0; }
   .host-tabs-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
   .host-tabs { display: flex; gap: 4px; overflow-x: auto; flex-wrap: wrap; }
   .host-tab { background: var(--bg-panel); border: 1px solid var(--border); color: var(--text-dim); padding: 7px 14px; border-radius: var(--radius-sm); font-size: 12.5px; cursor: pointer; display: flex; align-items: center; }

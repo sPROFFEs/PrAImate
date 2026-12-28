@@ -11,6 +11,7 @@ package main
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/sPROFFEs/PrAImate/internal/core"
 )
@@ -24,6 +25,8 @@ type StartedCodeSession struct {
 // choices before launching the native CLI. A failed launch removes the unused
 // chat row, so the Sessions list is not polluted by half-created terminals.
 func (a *App) StartCodeSessionWithSkills(agentID, cli, model, cwd, localEndpoint, localModel, choices string) (StartedCodeSession, error) {
+	a.codeSessionMu.Lock()
+	defer a.codeSessionMu.Unlock()
 	var out StartedCodeSession
 	chatID, err := a.RecordCodeSession(agentID, cli, model, cwd, localEndpoint, "", localModel)
 	if err != nil {
@@ -66,6 +69,13 @@ func (a *App) StartCodeSessionWithSkills(agentID, cli, model, cwd, localEndpoint
 // In particular, it consumes the chat's frozen, versioned skill selection so
 // edits made in the session settings govern the next native CLI process.
 func (a *App) StartTerminalForChat(chatID string, resume bool) (string, error) {
+	a.codeSessionMu.Lock()
+	defer a.codeSessionMu.Unlock()
+	if a.terms != nil {
+		if live := a.terms.forChat(chatID); live != "" {
+			return live, nil
+		}
+	}
 	c, err := a.requireCore()
 	if err != nil {
 		return "", err
@@ -97,7 +107,7 @@ func (a *App) StartTerminalForChat(chatID string, resume bool) (string, error) {
 		chat.WorkspacePath,
 		endpoint,
 		localModel,
-		resume,
+		resume && !chat.Settings.FreshTerminal,
 		nil,
 		&chat.Settings,
 		chatID,
@@ -108,6 +118,9 @@ func (a *App) StartTerminalForChat(chatID string, resume bool) (string, error) {
 	if err := a.BindChatToTerminal(termID, chatID); err != nil {
 		a.CloseTerminal(termID)
 		return "", err
+	}
+	if chat.Settings.FreshTerminal {
+		_ = c.SetSessionFlag(a.ctx, chatID, "fresh_terminal", false)
 	}
 	return termID, nil
 }
@@ -171,7 +184,14 @@ func (a *App) BindChatToTerminal(termID, chatID string) error {
 	if a.terms == nil || termID == "" || chatID == "" {
 		return fmt.Errorf("terminal id and chat id are required")
 	}
-	return a.terms.bindChat(termID, chatID)
+	if err := a.terms.bindChat(termID, chatID); err != nil {
+		return err
+	}
+	if a.core != nil {
+		_ = a.core.TouchCodeSession(a.ctx, chatID, time.Now())
+		a.sessionsChanged()
+	}
+	return nil
 }
 
 // GetCodeSessionSnapshot returns the bounded, in-memory output tail for a
@@ -181,4 +201,39 @@ func (a *App) GetCodeSessionSnapshot(chatID, termID string) (TerminalSnapshot, e
 		return TerminalSnapshot{}, fmt.Errorf("terminal manager is not available")
 	}
 	return a.terms.codeSnapshot(chatID, termID)
+}
+
+func (tm *termManager) forChat(chatID string) string {
+	if chatID == "" {
+		return ""
+	}
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	for _, s := range tm.sessions {
+		if s.chatID == chatID {
+			return s.id
+		}
+	}
+	return ""
+}
+
+// Update recency off the keystroke path, at most once per 10s per PTY.
+// Never persist the input itself or treat background terminal redraws as use.
+func (a *App) writeTerminalInput(id string, data []byte) error {
+	if err := a.terms.write(id, data); err != nil {
+		return err
+	}
+	if len(data) == 0 || a.core == nil {
+		return nil
+	}
+	now := time.Now()
+	a.terms.mu.Lock()
+	s := a.terms.sessions[id]
+	if s != nil && s.chatID != "" && now.Sub(s.lastInput) >= 10*time.Second {
+		s.lastInput = now
+		chatID, c, ctx := s.chatID, a.core, a.ctx
+		go func() { _ = c.TouchCodeSession(ctx, chatID, now) }()
+	}
+	a.terms.mu.Unlock()
+	return nil
 }

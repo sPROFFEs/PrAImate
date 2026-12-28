@@ -236,3 +236,130 @@ func TestListChats_NewestFirst(t *testing.T) {
 		t.Fatalf("expected alpha first (most-recent activity), got %q", chats[0].Title)
 	}
 }
+
+func TestSessionPageScopesSearchAndRecency(t *testing.T) {
+	c, ctx := newMemCore(t), context.Background()
+	create := func(surface, title string) *Chat {
+		ch, err := c.CreateChat(ctx, CreateChatRequest{Title: title, CLIAgent: "codex", Settings: ChatSettings{Surface: surface}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ch
+	}
+	old := create("code", "first")
+	ch := create("", "ordinary")
+	if _, err := c.AddMessage(ctx, ch.ID, "user", "needle_100%", nil); err != nil {
+		t.Fatal(err)
+	}
+	create("studio", "document")
+	for i := 0; i < 51; i++ {
+		create("code", fmt.Sprintf("needle%d", i))
+	}
+	for i := 0; i < 201; i++ {
+		create("workers", "needle")
+	}
+	check := func(surface, query string, offset, count int, first string) {
+		t.Helper()
+		rows, err := c.SessionPage(ctx, surface, query, offset, "", nil)
+		if err != nil || len(rows) != count || first != "" && rows[0].ID != first {
+			t.Fatalf("%s %q offset %d: got %d, want %d first %q, err %v", surface, query, offset, len(rows), count, first, err)
+		}
+	}
+	check("chat", "needle", 0, 1, ch.ID)
+	check("chat", "_100%", 0, 1, ch.ID)
+	check("chat", "_101%", 0, 0, "")
+	check("studio", "", 0, 1, "")
+	check("code", "", 50, 2, "")
+	activity := map[string]string{old.ID: "live", ch.ID: "pending"}
+	for filter, id := range map[string]string{"live": old.ID, "pending": ch.ID} {
+		rows, err := c.SessionPage(ctx, "sessions", "", 0, filter, activity)
+		if err != nil || len(rows) == 0 || rows[len(rows)-1].ID != id {
+			t.Fatalf("filter %s: %v %v", filter, rows, err)
+		}
+	}
+	if rows, err := c.SessionPage(ctx, "chat", "needle", 0, "idle", activity); err != nil || len(rows) != 0 {
+		t.Fatal("idle included pending", err)
+	}
+	check("sessions", "needle", 0, 51, "")
+	if err := c.TouchCodeSession(ctx, old.ID, time.Now().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	check("code", "", 0, 51, old.ID)
+	if _, err := c.SessionPage(ctx, "garbage", "", 0, "", nil); err == nil {
+		t.Fatal("invalid scope")
+	}
+}
+
+func TestSessionPageOrganizationAndMessageCursors(t *testing.T) {
+	c, ctx := newMemCore(t), context.Background()
+	ch, err := c.CreateChat(ctx, CreateChatRequest{Title: "History", CLIAgent: "codex"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 1000; i++ {
+		if _, err := c.AddMessage(ctx, ch.ID, "user", "needle", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page := func(before, after int64) []Message {
+		m, e := c.MessagePage(ctx, ch.ID, before, after)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return m
+	}
+	tail := page(0, 0)
+	if len(tail) != 61 || len(page(tail[1].ID, 0)) != 61 || len(page(0, tail[59].ID)) != 1 || len(page(0, tail[60].ID)) != 0 {
+		t.Fatal("cursor boundary")
+	}
+	if _, e := c.MessagePage(ctx, ch.ID, 5, 10); e == nil {
+		t.Fatal("mixed cursor")
+	}
+	if err = c.SetChatSessionID(ctx, ch.ID, "native-session"); err != nil {
+		t.Fatal(err)
+	}
+	if err = c.UpdateChatSettings(ctx, ch.ID, func(s *ChatSettings) {
+		s.Model = "changed"
+		if e := c.SetSessionFlag(ctx, ch.ID, "pinned", true); e != nil {
+			t.Fatal(e)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if fresh, e := c.GetChat(ctx, ch.ID); e != nil || fresh.Settings.Model != "changed" || !fresh.Settings.Pinned {
+		t.Fatal("concurrent update lost pin or model", e)
+	}
+	id, err := c.DuplicateSession(ctx, ch.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copyChat, err := c.GetChat(ctx, id)
+	if err != nil || copyChat.SessionID != "" || copyChat.Settings.Pinned {
+		t.Fatalf("copy identity %v %v", copyChat, err)
+	}
+	if transcript, e := c.ListMessages(ctx, id, 0); e != nil || len(transcript) != 1000 || transcript[999].ID == tail[60].ID {
+		t.Fatal("copy transcript", e)
+	}
+	list := func(status string) []Chat {
+		chs, e := c.SessionPage(ctx, "sessions", "needle", 0, status, nil)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return chs
+	}
+	if all := list(""); len(all) != 2 || all[0].ID != ch.ID || len(list("pinned")) != 1 {
+		t.Fatal("pins")
+	}
+	if err = c.SetSessionFlag(ctx, ch.ID, "archived", true); err != nil {
+		t.Fatal(err)
+	}
+	if len(list("")) != 1 || len(list("pinned")) != 0 || len(list("archived")) != 1 {
+		t.Fatal("archive visibility")
+	}
+	if err = c.SetSessionFlag(ctx, ch.ID, "archived", false); err != nil || len(list("")) != 2 {
+		t.Fatal("restore", err)
+	}
+	if err = c.SetSessionFlag(ctx, ch.ID, "tools", true); err == nil {
+		t.Fatal("unexpected flag")
+	}
+}

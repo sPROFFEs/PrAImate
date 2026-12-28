@@ -22,7 +22,7 @@ export async function installRemoteBridge(token, options = {}) {
           try { notify(name, await client.call('api.GetTerminalSnapshot', [id])) } catch { /* Exited terminals are refreshed from the session list. */ }
         }
         notify('praimate:detached-resync', {}); notify('praimate:remote-resync', {})
-      } else { if (event.name !== 'praimate:editor-fs' || !event.payload.workspace || event.payload.workspace === workspace) notify(event.name, event.payload); if (event.name === 'praimate:worker-update') notify('praimate:detached-connected', {}) }
+      } else { if (event.name !== 'praimate:editor-fs' || !event.payload.workspace || event.payload.workspace === workspace) notify(event.name, event.payload) }
     },
   })
   const status = await client.connect()
@@ -85,7 +85,10 @@ export async function installRemoteBridge(token, options = {}) {
   }
   const openEditor = studio.open
   const file = (method, params) => client.call(method, [{ workspace, ...params }])
+  // The remote tab has independent navigation. Explicit deep links win.
   const local = {
+    WorkspaceView: () => editor.has('page') || workspace ? null : { page: sessionStorage.getItem('praimate:page') },
+    SaveWorkspaceView: page => sessionStorage.setItem('praimate:page', page),
     ServerStartupStatus: () => window.praimateManagedHost ? window.praimateManagedHost.native.ServerStartupStatus() : client.call('api.ServerStartupStatus', []),
     ServerStartupLogs: () => window.praimateManagedHost ? window.praimateManagedHost.native.ServerStartupLogs() : client.call('api.ServerStartupLogs', []),
     InstallServerStartup: (...args) => {if(window.praimateManagedHost)return window.praimateManagedHost.native.InstallServerStartup(...args);throw new Error('Authorize system startup from the Server desktop app on its host')},

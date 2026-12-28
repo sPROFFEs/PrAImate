@@ -495,7 +495,12 @@ func (m *Manager) List() ([]Run, error) {
 	for _, run := range m.runs {
 		runs = append(runs, Run{ID: run.ID, Title: run.Title, Task: run.Task, Status: run.Status, StartedAt: run.StartedAt, UpdatedAt: run.UpdatedAt})
 	}
-	sort.Slice(runs, func(i, j int) bool { return runs[i].UpdatedAt.After(runs[j].UpdatedAt) })
+	sort.Slice(runs, func(i, j int) bool {
+		if runs[i].UpdatedAt.Equal(runs[j].UpdatedAt) {
+			return runs[i].ID > runs[j].ID
+		}
+		return runs[i].UpdatedAt.After(runs[j].UpdatedAt)
+	})
 	return runs, nil
 }
 

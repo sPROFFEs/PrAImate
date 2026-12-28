@@ -90,6 +90,7 @@ func (a *App) SendChatStream(chatID, message string, attachments []string) (*cor
 	}
 	a.chatLive[chatID] = &liveChatTurn{turnID: runID}
 	a.chatCancelMu.Unlock()
+	a.sessionsChanged()
 	cleanup := func() {
 		cancel()
 		a.chatCancelMu.Lock()

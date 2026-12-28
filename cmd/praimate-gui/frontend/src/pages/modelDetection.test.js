@@ -31,6 +31,7 @@ test('Code ignores a late catalogue after switching CLI', async () => {
 })
 
 for (const [page, name, start, end, field] of [
+  ['Documents', 'cfgCliChanged', '  async function cfgCliChanged()', '  async function saveConfig()', 'cfg'],
   ['Chats', 'cfgCliChanged', '  async function cfgCliChanged()', '  async function saveConfig()', 'cfg'],
   ['Editor', 'cfgCliChanged', '  async function cfgCliChanged()', '  async function saveConfig()', 'cfg'],
   ['Agents', 'dlgCliChanged', '  async function dlgCliChanged()', '  async function dlgPickFolder()', 'dlg'],

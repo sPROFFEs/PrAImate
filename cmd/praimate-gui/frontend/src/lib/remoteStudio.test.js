@@ -60,9 +60,9 @@ test('browser reserves the Studio window before awaiting the chat lookup', async
   const tab = { close() {} }
   const studio = remoteStudio({ async call(method) {
     calls.push(method)
-    return method === 'api.ListChats' ? [{ ID: 'fixture', WorkspacePath: '/srv/work' }] : '/srv/work'
+    return method === 'api.SessionByID' ? { ID: 'fixture', WorkspacePath: '/srv/work' } : '/srv/work'
   }}, () => { calls.push('popup'); return tab }, 'https://server.example', 'fixture')
   assert.equal(await studio.openChat('fixture'), 'fixture')
-  assert.deepEqual(calls, ['popup', 'api.ListChats', 'projects.validate'])
+  assert.deepEqual(calls, ['popup', 'api.SessionByID', 'projects.validate'])
   assert.match(tab.location, /workspace=.*&chat=fixture/)
 })

@@ -37,6 +37,13 @@
     cleanup.push(onApproval(request => { if (request.chatId === mode.sessionId && !approvals.some(r => r.id === request.id)) approvals = [...approvals,request] }))
     if (window.runtime?.EventsOn) {
       cleanup.push(window.runtime.EventsOn('praimate:approval-resolved', request => { approvals = approvals.filter(item => item.id !== request.id) }))
+      let scheduled
+      cleanup.push(() => clearTimeout(scheduled))
+      cleanup.push(window.runtime.EventsOn('praimate:worker-update', event => {
+        if (event?.id !== mode.sessionId || scheduled || document.hidden) return
+        scheduled = setTimeout(() => { scheduled = null; poller.request() }, 500)
+      }))
+      cleanup.push(window.runtime.EventsOn('praimate:detached-resync', () => poller.request()))
       cleanup.push(window.runtime.EventsOn('praimate:detached-connected', () => poller.request()))
       cleanup.push(window.runtime.EventsOn('praimate:detached-disconnected', () => { connected = false; error = 'Main PrAImate window disconnected. Execution is managed by the main process.' }))
     }

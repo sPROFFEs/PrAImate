@@ -27,8 +27,7 @@ export function remoteStudio(client, openWindow, origin, version, workspaceChang
   return {
     open,
     openChat: id => openRoute(async () => {
-      const chats = await client.call('api.ListChats', [])
-      const chat = chats.find(item => item.ID === id)
+      const chat = await client.call('api.SessionByID', [id])
       if (!chat) throw new Error('Conversation not found')
       return { workspace: await client.call('projects.validate', [chat.WorkspacePath]), chat: id }
     }),
