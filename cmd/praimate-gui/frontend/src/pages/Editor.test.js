@@ -21,7 +21,7 @@ function fixture(t, methods = {}) {
     EditorListFiles:async()=>['file.md'], EditorReadFile:async()=> 'agent text',
     EditorWriteFile:async(...args)=>calls.push(['write',...args]),
     SaveStudioConfig:async(...args)=>{calls.push(['save',...args]);chat={...chat,WorkspacePath:args.at(-1)}},
-    ChatMessages:async()=>[], ListChats:async()=>[chat],
+    ChatMessages:async()=>[], ChatMessagePage:async()=>[], SessionByID:async()=>chat,
     ...methods,
   }
   globalThis.window = {addEventListener(){},removeEventListener(){},go:{main:{App:api}}}

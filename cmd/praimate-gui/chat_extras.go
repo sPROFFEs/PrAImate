@@ -346,3 +346,114 @@ func copyFile(src, dst string) error {
 	}
 	return out.Close()
 }
+
+type SessionPageResult struct {
+	Rows     []core.Chat       `json:"rows"`
+	Activity map[string]string `json:"activity"`
+}
+
+func (a *App) ListSessionPage(surface, query string, offset int, status string) (SessionPageResult, error) {
+	var result SessionPageResult
+	c, err := a.requireCore()
+	if err != nil {
+		return result, err
+	}
+	active := make(map[string]string)
+	for _, id := range a.ActiveChatIDs() {
+		active[id] = "live"
+	}
+	for _, term := range a.ListTerminalSessions() {
+		if term.ChatID != "" {
+			active[term.ChatID] = "live"
+		}
+	}
+	a.approvalMu.Lock()
+	broker := a.approval
+	a.approvalMu.Unlock()
+	if broker != nil {
+		broker.mu.Lock()
+		for _, id := range broker.scopes {
+			active[id] = "pending"
+		}
+		broker.mu.Unlock()
+	}
+	rows, err := c.SessionPage(a.ctx, surface, query, offset, status, active)
+	if err != nil {
+		return result, err
+	}
+	result.Rows = redactChatCredentials(rows)
+	result.Activity = make(map[string]string)
+	for _, row := range rows {
+		if state := active[row.ID]; state != "" {
+			result.Activity[row.ID] = state
+		}
+	}
+	return result, nil
+}
+
+func (a *App) SessionByID(id string) (*core.Chat, error) {
+	if client := a.detachedClient; client != nil {
+		if id != client.mode.sessionID {
+			return nil, errors.New("chat is outside this detached window")
+		}
+		var chat core.Chat
+		if err := client.rpc("studio.session", nil, &chat); err != nil {
+			return nil, err
+		}
+		return &chat, nil
+	}
+	c, err := a.requireCore()
+	if err != nil {
+		return nil, err
+	}
+	chat, err := c.GetChat(a.ctx, id)
+	return redactChatCredential(chat), err
+}
+
+func (a *App) ChatMessagePage(id string, before, after int64) ([]core.Message, error) {
+	if client := a.detachedClient; client != nil {
+		if id != client.mode.sessionID {
+			return nil, errors.New("chat is outside this detached window")
+		}
+		var rows []core.Message
+		err := client.rpc("chat.page", struct{ Before, After int64 }{before, after}, &rows)
+		return rows, err
+	}
+	c, err := a.requireCore()
+	if err != nil {
+		return nil, err
+	}
+	return c.MessagePage(a.ctx, id, before, after)
+}
+
+func (a *App) OrganizeSession(id, action string) (result string, failure error) {
+	defer func() {
+		if failure == nil {
+			a.sessionsChanged()
+		}
+	}()
+	c, err := a.requireCore()
+	if err != nil {
+		return "", err
+	}
+	switch action {
+	case "duplicate":
+		return c.DuplicateSession(a.ctx, id)
+	case "pin", "unpin":
+		return id, c.SetSessionFlag(a.ctx, id, "pinned", action == "pin")
+	case "archive", "restore":
+		if action == "archive" {
+			for _, active := range a.ActiveChatIDs() {
+				if active == id {
+					return "", errors.New("wait for the reply before archiving")
+				}
+			}
+			if a.terms != nil && a.terms.forChat(id) != "" {
+				return "", errors.New("stop the terminal before archiving")
+			}
+		}
+		return id, c.SetSessionFlag(a.ctx, id, "archived", action == "archive")
+	default:
+		return "", errors.New("unsupported session action")
+	}
+}

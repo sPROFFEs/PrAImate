@@ -1,4 +1,14 @@
 <script>
+  import { onMount, onDestroy, tick } from 'svelte'
+  import { focusDialog } from './focusDialog.js'
+  import { activityCounts } from './workspaceActivity.js'
+  import { floatingPanel } from './floatingPanel.js'
+  import { api } from './api.js'
+  import { showConfirm } from './stores.js'
+  import { term } from './terminal.js'
+  import { relativeTime, sessionDeleted, sessionList } from './sessionList.js'
+  import SessionControls from './SessionControls.svelte'
+  import { activePage, pageRevision, openChatId, pendingTerm } from './stores.js'
   // SessionPanel — a flyout listing every open chat/Studio/Code session
   // the user currently has, with a live indicator for chats that are
   // mid-stream. Click an item to jump back to it without losing the
@@ -11,18 +21,57 @@
   // existing window is still alive, the OS just gives the user two; if
   // it crashed, this brings it back. Trade-off documented in the
   // tooltip.
-  import { onMount, onDestroy } from 'svelte'
-  import { floatingPanel } from './floatingPanel.js'
-  import { api } from './api.js'
-  import { showConfirm } from './stores.js'
-  import { term, findTerminalForChat } from './terminal.js'
-  import { activePage, pageRevision, openChatId, pendingTerm } from './stores.js'
+  export let pages = []
+  let palette = false
+  let panel
+  $: liveCount = ($activityCounts.chats || 0) + ($activityCounts.documents || 0) + ($activityCounts.code || 0)
+  $: matchingPages = pages.filter(p => p.label.toLowerCase().includes($list.query.trim().toLowerCase()))
+  export async function search() {
+    if (deleting) return
+    open = false
+    await tick()
+    palette = true
+    error = ''
+    list.search('')
+    open = true
+    list.filter('')
+  }
+  function place(node) {
+    const close = () => open = false
+    if (!palette) return floatingPanel(node, { anchor: trigger, close })
+    document.body.appendChild(node)
+    const trap = focusDialog(node, { onClose:close })
+    node.addEventListener('keydown', navigate)
+    const outside = event => { if (!node.contains(event.target)) close() }
+    document.addEventListener('pointerdown', outside)
+    return { destroy() { document.removeEventListener('pointerdown', outside); node.removeEventListener('keydown', navigate); trap.destroy(); node.remove() } }
+  }
+  function navigate(event) {
+    if (!palette || event.isComposing || event.target.tagName === 'SELECT') return
+    const buttons = [...panel.querySelectorAll('[data-result]')]
+    if (event.key === 'Enter' && event.target.type === 'search' && $list.query.trim() && !$list.loading) {
+      const session = panel.querySelector('.row-main')
+      if (session && !matchingPages.some(p => p.label.toLowerCase() === $list.query.trim().toLowerCase())) {
+        event.preventDefault()
+        session.click()
+        return
+      }
+    }
+    const i = buttons.indexOf(event.target)
+    if (event.key === 'Enter' && event.target.type === 'search' && buttons.length) {
+      event.preventDefault()
+      const exact = matchingPages.findIndex(p => p.label.toLowerCase() === $list.query.trim().toLowerCase())
+      buttons[Math.max(0, exact)].click()
+    } else if (['ArrowDown', 'ArrowUp'].includes(event.key) && buttons.length) {
+      event.preventDefault()
+      const next = i < 0 ? (event.key === 'ArrowDown' ? 0 : buttons.length - 1) : i + (event.key === 'ArrowDown' ? 1 : -1)
+      buttons[(next + buttons.length) % buttons.length].focus()
+    }
+  }
 
-  let chats = []
-  let agents = []
+  const list = sessionList('sessions')
+  $: chats = $list.rows
   let agentNames = new Map()
-  let active = new Set()
-  let liveTerms = new Map() // chatID → termID (live PTY we can resume)
   let open = false
   let loading = false
   let timer = null
@@ -34,30 +83,7 @@
     if (loading) return
     loading = true
     try {
-      const [cs, ids, terms, loadedAgents] = await Promise.all([
-        api.listChats(),
-        api.activeChatIDs().catch(() => []),
-        api.listTerminalSessions().catch(() => []),
-        api.listAgents().catch(() => []),
-      ])
-      chats = (cs || []).filter(c => c.Settings?.surface !== 'workers' && c.Settings?.surface !== 'workflow')
-      agents = loadedAgents || []
-      agentNames = new Map(agents.map((a) => [a.id, a.name || a.id]))
-      active = new Set(ids || [])
-      const m = new Map()
-      for (const t of (terms || [])) if (t.chatId) m.set(t.chatId, t)
-      // Heal sessions created by older builds where a quick navigation could
-      // leave the PTY unbound. The fallback is deliberately unique-by-folder
-      // and CLI, so it cannot steal another chat's running process.
-      for (const c of chats) {
-        if (surfaceOf(c) !== 'code' || m.has(c.ID)) continue
-        const recovered = findTerminalForChat(terms, c)
-        if (!recovered) continue
-        try { await api.bindChatToTerminal(recovered.id, c.ID) } catch { continue }
-        recovered.chatId = c.ID
-        m.set(c.ID, recovered)
-      }
-      liveTerms = m
+      await list.load()
     } catch (e) {
       error = String(e)
     } finally {
@@ -86,31 +112,19 @@
     return ['claude', 'openclaude', 'codex', 'opencode', 'praimate-code', 'praimate-cli'].includes(cli)
   }
 
-  function fmtAgo(iso) {
-    if (!iso) return ''
-    const t = new Date(iso).getTime()
-    if (Number.isNaN(t)) return ''
-    const ms = Date.now() - t
-    const s = Math.round(ms / 1000)
-    if (s < 60) return `${s}s ago`
-    const m = Math.round(s / 60)
-    if (m < 60) return `${m}m ago`
-    const h = Math.round(m / 60)
-    if (h < 24) return `${h}h ago`
-    return `${Math.round(h / 24)}d ago`
-  }
-
   async function deleteSession(c) {
     await api.cancelChatTurn(c.ID)
-    const live = liveTerms.get(c.ID)
-    if (live) await term.close(live.id)
+    if (surfaceOf(c) === 'code') {
+      const live = (await api.listTerminalSessions() || []).find(term => term.chatId === c.ID)
+      if (live) await term.close(live.id)
+    }
     await api.deleteChat(c.ID)
     if ($openChatId === c.ID) openChatId.set('')
-    pageRevision.update(n => n + 1)
+    sessionDeleted(c.ID)
   }
 
   async function closeSession(c) {
-    if (deleting) return
+    if (deleting || loading || $list.loading) return
     deleting = true
     try {
       const ok = await showConfirm({
@@ -127,14 +141,14 @@
   }
 
   async function closeAllSessions() {
-    if (deleting || !chats.length) return
+    if (deleting || loading || $list.loading || !chats.length) return
     const sessions = [...chats]
     deleting = true
     try {
       const ok = await showConfirm({
         title: 'Delete all listed sessions?',
         message: `Permanently delete all ${sessions.length} listed conversations and their messages throughout PrAImate? Running replies and terminals will stop. This includes saved sessions that are not running. Project files are kept. This cannot be undone.`,
-        confirmLabel: 'Delete all sessions'
+        confirmLabel: 'Delete listed sessions'
       })
       if (!ok) return
       error = ''
@@ -152,17 +166,27 @@
       // — Wails v2 has no cross-process focus primitive on Linux.
       try {
         await api.openEditorWindow(c.WorkspacePath || '', c.AgentID || '', c.CLIAgent || '', c.Settings?.model || '', c.ID, c.Settings?.local?.endpoint || '', c.Settings?.local?.api_key || '', c.Settings?.local?.model || '')
-      } catch (e) { console.error(e) }
+      } catch (e) { error = String(e); open = true }
       return
     }
     if (s === 'code') {
+      let live
+      try {
+        live = (await api.listTerminalSessions() || []).find(term => term.chatId === c.ID)
+        if (live) {
+          const detached = await api.detachedWindows()
+          if (detached?.some(item => item.kind === 'terminal' && item.sessionId === live.id)) {
+            throw new Error('Close the detached terminal window to reattach it here.')
+          }
+          await api.bindChatToTerminal(live.id, c.ID)
+        }
+      } catch (e) { error = String(e); open = true; return }
       // Code sessions live on the Code page. If we have a live PTY
       // for this chat, reattach to its existing stream — no second
       // process. If not (GUI was restarted or the process died), use
       // that CLI's native resume command in the same folder. The presence of a
       // live term is also what the green "live" dot in the row
       // signals to the user.
-      const live = liveTerms.get(c.ID)
       pendingTerm.set({
         termId: live ? live.id : '',
         chatId: c.ID,
@@ -175,11 +199,11 @@
         localEndpoint: c.Settings?.local?.endpoint || '',
         localApiKey: c.Settings?.local?.api_key || '',
         localModel: c.Settings?.local?.model || '',
-        note: live
+        note: live || c.Settings?.fresh_terminal
           ? ''
           : supportsNativeTerminalResume(c.CLIAgent)
             ? 'previous PTY ended — resumed the most recent native session in this folder'
-            : 'previous PTY ended — this CLI has no automatic native resume; started a new process with the archived transcript above',
+            : 'previous PTY ended — this CLI has no automatic native resume; started a new process',
       })
       activePage.set('code')
       pageRevision.update((n) => n + 1)
@@ -193,50 +217,78 @@
   }
 
   onMount(() => {
-    load()
-    // Refresh every 3s while the panel is open so the live indicator
-    // tracks streams without the user hammering a refresh button.
-    timer = setInterval(() => { if (open && !document.hidden) load() }, 3000)
+    const stop = list.watch(null, () => open)
+    // Events update the rows. Reconcile occasionally for external CLI writes.
+    timer = setInterval(() => { if (open && !document.hidden && !deleting && !$list.loading) load() }, 30000)
+    return stop
   })
   onDestroy(() => clearInterval(timer))
 
   function toggle() {
+    const resetFilter = palette
+    if (resetFilter) {
+      list.search('')
+      list.filter('')
+    }
+    palette = false
     open = !open
-    if (open && !document.hidden) load()
+    if (open && !document.hidden) {
+      error = ''
+      if (!resetFilter) load()
+      api.listAgents().then(items => {
+        agentNames = new Map((items || []).map(a => [a.id, a.name || a.id]))
+      }).catch(() => {})
+    }
   }
 </script>
 
 <div class="wrap">
   <button bind:this={trigger} aria-expanded={open} aria-controls="session-flyout" class="sess-btn" title="Saved and running sessions" on:click={toggle} class:on={open}>
-    <span class="dot" class:live={active.size > 0}></span>
-    <span class="lbl">Sessions{active.size ? ` · ${active.size} live` : ''}</span>
+    <span class="dot" class:live={liveCount > 0}></span>
+    <span class="lbl">Sessions{liveCount ? ` · ${liveCount} live` : ''}</span>
   </button>
 
+  <button class="quick" aria-label="Search pages and sessions" title="Search pages and sessions (Ctrl+K)" on:click={search}>⌕ <kbd>Ctrl K</kbd></button>
   {#if open}
-    <div class="sheet" id="session-flyout" role="dialog" aria-label="Sessions" tabindex="-1" use:floatingPanel={{ anchor: trigger, close: () => open = false }}>
+    <div class="sheet" class:palette bind:this={panel} id="session-flyout" role="dialog" aria-label={palette ? 'Quick search' : 'Sessions'} aria-modal={palette} tabindex="-1" use:place>
+      {#if palette}
+        <div class="panel-search">
+          <SessionControls {list} messages label="Search pages and sessions" />
+          <div class="shortcuts">
+            {#each matchingPages as page}
+              <button data-result class="btn sm" on:click={() => { open = false; activePage.set(page.id) }}>{page.label}</button>
+            {/each}
+          </div>
+          <div class="row"><span class="card-sub grow">↑ ↓ Navigate · Enter Open · Esc Close</span>
+            <button class="btn sm" on:click={() => open = false}>Close</button>
+          </div>
+          {#if error}<div class="panel-error" role="alert">{error}</div>{/if}
+        </div>
+      {:else}
       <div class="sheet-head">
         <strong class="grow">Sessions</strong>
-        <button class="close-all" title="Delete all listed sessions and their saved history" on:click={closeAllSessions} disabled={loading || deleting || chats.length === 0}>Delete all</button>
-        <button class="x" title="Refresh" on:click={load} disabled={loading}>↻</button>
+        <button class="close-all" title="Delete all listed sessions and their saved history" on:click={closeAllSessions} disabled={loading || $list.loading || !!$list.error || deleting || chats.length === 0}>Delete listed</button>
         <button class="x" title="Close panel" aria-label="Close sessions panel" on:click={() => (open = false)}>×</button>
       </div>
       {#if error}<div class="panel-error" role="alert">{error}</div>{/if}
       <div class="panel-hint">Saved conversations and running terminals. Deleting a session removes its history from PrAImate.</div>
-      {#if chats.length === 0}
+      <div class="panel-search"><SessionControls {list} messages label="Search saved sessions" /></div>
+      {/if}
+      {#if !chats.length && !$list.loading && !$list.error && !$list.query && !$list.status}
         <div class="empty">No chats yet — start one from the Code, Chats, or Agents page.</div>
       {/if}
-      {#each chats as c}
+      {#each chats as c (c.ID)}
         {@const s = surfaceOf(c)}
-        {@const liveStream = active.has(c.ID)}
-        {@const liveTerm = s === 'code' && liveTerms.has(c.ID)}
+        {@const liveStream = !!$list.activity[c.ID]}
+        {@const liveTerm = s === 'code' && liveStream}
         <div class="row" role="presentation">
-          <button class="row-main grow" on:click={() => jump(c)} title={liveTerm ? `${c.Title} (PTY running — click to reattach)` : `Jump to ${c.Title}`}>
+          <button data-result class="row-main grow" disabled={deleting} on:click={() => jump(c)} title={liveTerm ? `${c.Title} (PTY running — click to reattach)` : `Jump to ${c.Title}`}>
             <span class="pulse" class:live={liveStream || liveTerm}></span>
             <span class="surf surf-{s}">{surfaceLabel(s)}</span>
             <span class="title grow">{c.Title || c.ID}</span>
-            <span class="meta">{#if c.AgentID}Agent: {agentName(c)} · {/if}{c.CLIAgent || ''} · {fmtAgo(c.UpdatedAt || c.CreatedAt)}</span>
+            <span class="meta">{#if $list.activity[c.ID] === 'pending'}Awaiting approval · {/if}{#if c.AgentID}Agent: {agentName(c)} · {/if}{c.CLIAgent || ''} · {relativeTime(c.UpdatedAt || c.CreatedAt)}</span>
           </button>
-          <button class="row-close" disabled={deleting} aria-label={`Delete session ${c.Title || c.ID}`} title="Delete session and saved history" on:click|stopPropagation={() => closeSession(c)}>×</button>
+          {#if !palette}<button class="row-close" disabled={deleting || loading || $list.loading} aria-label={`Delete session ${c.Title || c.ID}`} title="Delete session and saved history" on:click|stopPropagation={() => closeSession(c)}>×</button>{/if}
         </div>
       {/each}
     </div>
@@ -244,13 +296,21 @@
 </div>
 
 <style>
-  .wrap { position: relative; }
+  .wrap { position:relative; display:flex; gap:4px; align-items:center; }
+  .quick { display:flex; align-items:center; gap:3px; padding:4px; background:none; color:var(--text-dim); border:1px solid var(--border); border-radius:6px; cursor:pointer; font-size:15px; }
+  kbd { font-size:10px; white-space:nowrap; }
+  .palette { top:9dvh; left:50%; transform:translateX(-50%); max-height:80dvh; }
+  .palette .panel-search { position:sticky; top:0; background:var(--bg-raised); padding:12px; border-bottom:1px solid var(--border); }
+  .shortcuts { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:8px; }
+  .palette :global(.session-preview) { display:none; }
+  .palette .row-main { scroll-margin-block:230px 10px; }
+  .palette .row-main:focus-visible { background:var(--bg-panel); outline-offset:-2px; }
   .sess-btn {
     display: inline-flex; align-items: center; gap: 8px;
     background: none; border: 1px solid transparent;
     color: var(--text); cursor: pointer;
     padding: 5px 10px; font-size: 12px; border-radius: 8px;
-    width: 100%; text-align: left;
+    min-width:0; flex:1; text-align:left;
   }
   .sess-btn:hover, .sess-btn.on {
     background: var(--bg-raised, rgba(255,255,255,0.06));
@@ -272,6 +332,7 @@
     z-index: 19000;
   }
   .panel-error { padding: 12px; color: var(--err); overflow-wrap: anywhere; }
+  .panel-search { padding:8px 12px 0; }
   .panel-hint { padding: 10px 12px; font-size: 11px; color: var(--text-dim); border-bottom: 1px solid var(--border); }
   .sheet-head { position: sticky; top: 0; background: var(--bg-raised, var(--bg-panel)); z-index: 1; display: flex; gap: 6px; align-items: center; padding: 8px 10px; border-bottom: 1px solid var(--border); }
   .sheet-head .x { background: none; border: none; color: var(--text-dim); cursor: pointer; padding: 2px 8px; font-size: 14px; }

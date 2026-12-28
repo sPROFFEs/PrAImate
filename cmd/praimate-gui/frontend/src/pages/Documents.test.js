@@ -15,7 +15,7 @@ function fixture(t,failSelection=false){
   const previous=globalThis.window,calls=[]
   const servers=[{id:'documentation-id',name:'Human readable documentation',enabled:true},{id:'disabled-id',name:'Disabled server',enabled:false}]
   globalThis.window={go:{main:{App:{
-    ListChats:async()=>[],ListAgents:async()=>[{id:'persona',mcp_servers:['documentation-id']}],
+    ListSessionPage:async()=>({rows:[]}),ListAgents:async()=>[{id:'persona',mcp_servers:['documentation-id']}],
     ListCLIs:async()=>[{id:'codex',available:true}],LocalLLMModels:async()=>({configured:false}),ListCLIModels:async()=>[],
     MCPServers:async()=>servers,PreflightExecution:async()=>({ok:true,issues:[]}),
     PrepareStudioChat:async()=>{calls.push(['prepare']);return 'created-chat'},

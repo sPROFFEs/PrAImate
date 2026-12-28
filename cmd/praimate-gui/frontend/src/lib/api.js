@@ -98,6 +98,13 @@ export const api = {
     call('CompleteFirstRun', root, samples, agents, cloneURL || ''),
 
   listChats: () => call('ListChats'),
+  workspaceActivity: () => call('WorkspaceActivity'),
+  workspaceView: () => call('WorkspaceView'),
+  saveWorkspaceView: (page, chat) => call('SaveWorkspaceView', page, chat),
+  sessionPage: (surface, query, offset, status) => call('ListSessionPage', surface, query, offset, status),
+  sessionByID: id => call('SessionByID', id),
+  chatMessagePage: (id, before, after) => call('ChatMessagePage', id, before, after),
+  organizeSession: (id, action) => call('OrganizeSession', id, action),
   chatMessages: (id) => call('ChatMessages', id),
   deleteChat: (id) => call('DeleteChat', id),
   startChat: (agentID, cli, cwd) => call('StartChat', agentID, cli, cwd),

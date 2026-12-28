@@ -1,4 +1,5 @@
 <script>
+  import { focusDialog } from '../lib/focusDialog.js'
   import ModelRefresh from '../lib/ModelRefresh.svelte'
   // Agents — see / edit / add / delete agents, and launch them on any
   // allowed surface: Chat (interpreter), Terminal (live CLI), or
@@ -15,6 +16,10 @@
   import { LOCAL_ROUTABLE_CLIS, localRoutingUnavailableMessage, supportsLocalRouting } from '../lib/localRouting.js'
 
   let agents = []
+  let agentFilter = ''
+  let loadingAgents = true
+  $: filteredAgents = agents.filter(agent => [agent.name, agent.id, agent.description, ...(agent.supports || [])]
+    .some(value => value?.toLowerCase().includes(agentFilter.trim().toLowerCase())))
   let runtimeModes = {}
   let error = ''
   let notice = ''
@@ -81,7 +86,7 @@
       error = ''
     } catch (e) {
       error = String(e)
-    }
+    } finally { loadingAgents = false }
   }
 
   // --- launch dialog (surface + CLI + model + folder) ------------------------
@@ -685,7 +690,7 @@
 
   {#if agentImportReview}
     <div class="modal-backdrop" style="z-index:12000" on:click|self={() => !importingAgent && (agentImportReview = null)}>
-      <div class="modal-content" role="dialog" aria-modal="true" aria-labelledby="agent-import-title" style="max-width:680px">
+      <div class="modal-content" role="dialog" aria-modal="true" aria-labelledby="agent-import-title" use:focusDialog={{onClose: () => !importingAgent && (agentImportReview = null)}} style="max-width:680px">
         <h2 id="agent-import-title">Review agent package</h2>
         <p><strong>{agentImportReview.agent.name}</strong> · <span class="mono">{agentImportReview.agent.id}</span></p>
         <p class="card-sub">Import installs the agent, knowledge and requirements, then approves only the immutable skill versions listed here. It does not execute scripts or grant tools.</p>
@@ -720,7 +725,7 @@
     <!-- svelte-ignore a11y-click-events-have-key-events -->
     <!-- svelte-ignore a11y-no-static-element-interactions -->
     <div class="modal-backdrop" on:click|self={() => !dlg.busy && (dlg = null)}>
-    <div class="modal-content launch-modal" role="dialog" aria-modal="true" aria-labelledby="agent-launch-title">
+    <div class="modal-content launch-modal" role="dialog" aria-modal="true" aria-labelledby="agent-launch-title" use:focusDialog={{onClose: () => !dlg.busy && (dlg = null)}}>
       <div class="card-title">
         <span id="agent-launch-title">
         {dlg.surface === 'chat' ? 'New chat' : dlg.surface === 'terminal' ? 'Open in Code' : 'Open studio'}
@@ -814,8 +819,13 @@
   </div>
 {/if}
 
-  {#each agents as a}
-    <div class="card">
+  {#if agents.length}
+    <input type="search" class="field" style="max-width:520px; margin-bottom:12px" aria-label="Search agents" placeholder="Search agents by name, description or CLI…" bind:value={agentFilter} />
+  {/if}
+  {#if loadingAgents}<p role="status">Loading agents…</p>
+  {:else if !filteredAgents.length && !error}<p class="empty">{agentFilter ? 'No matching agents.' : 'Create or import an agent to get started.'}</p>{/if}
+  {#each filteredAgents as a (a.id)}
+    <div class="card agent-summary">
       <div class="row">
         <div class="grow">
           <div class="card-title">{a.name} <span class="card-sub mono">({a.id})</span> {#if runtimeModes[a.id]?.mode === 'agentic'}<span class="pill warn">Managed Autonomous</span>{:else if runtimeModes[a.id]?.mode === 'invalid'}<span class="pill danger">Invalid runtime</span>{:else}<span class="pill">Native CLI</span>{/if}</div>
@@ -868,6 +878,8 @@
 {/if}
 
 <style>
+  .agent-summary > .row { flex-wrap:wrap; }
+  .agent-summary > .row > .grow { min-width:0; flex-basis:185px; }
   .requirements-result { margin-top: 10px; border: 1px solid var(--ok); border-radius: var(--radius-sm); padding: 8px 10px; color: var(--text-dim); }
   .requirements-result.failed { border-color: var(--err); }
   .requirements-result pre { max-height: 180px; overflow: auto; white-space: pre-wrap; margin: 7px 0; font: 11px/1.4 var(--mono); }

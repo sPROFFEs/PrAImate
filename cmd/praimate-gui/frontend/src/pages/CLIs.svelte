@@ -192,10 +192,10 @@
 
   onMount(async () => {
     if (typeof window !== 'undefined' && window.runtime?.EventsOn) {
-      window.runtime.EventsOn('praimate:install', (ev) => {
+      unsub = window.runtime.EventsOn('praimate:install', (ev) => {
         if (!installModal || !ev?.cli || ev.cli === installModal.id) appendInstallLine(ev?.line)
       })
-      unsub = () => window.runtime.EventsOff('praimate:install')
+      unsub ||= () => {}
     }
     // Render instantly from the app-warmed prefetch cache, then refresh
     // in the background so the tab never shows a spinner on first open.

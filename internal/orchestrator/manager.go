@@ -89,12 +89,13 @@ type Turn struct {
 }
 
 type Manager struct {
-	core    *core.Core
-	ctx     context.Context
-	mu      sync.Mutex
-	runs    map[string]*Run
-	loadErr error
-	closed  bool
+	core        *core.Core
+	ctx         context.Context
+	mu          sync.Mutex
+	runs        map[string]*Run
+	loadErr     error
+	closed      bool
+	subscribers map[chan string]struct{}
 }
 
 func NewManager(c *core.Core, ctx context.Context) *Manager {
@@ -428,6 +429,7 @@ func (m *Manager) execute(ctx context.Context, cancel context.CancelFunc, id str
 			m.mu.Lock()
 			if run := m.runs[id]; run != nil {
 				recordWorkerActivity(run, event)
+				m.notifyLocked(id)
 				if checkpointActivity(run, event) {
 					if err := m.saveRunLocked(run); err != nil {
 						cancel()
@@ -493,7 +495,12 @@ func (m *Manager) List() ([]Run, error) {
 	for _, run := range m.runs {
 		runs = append(runs, Run{ID: run.ID, Title: run.Title, Task: run.Task, Status: run.Status, StartedAt: run.StartedAt, UpdatedAt: run.UpdatedAt})
 	}
-	sort.Slice(runs, func(i, j int) bool { return runs[i].UpdatedAt.After(runs[j].UpdatedAt) })
+	sort.Slice(runs, func(i, j int) bool {
+		if runs[i].UpdatedAt.Equal(runs[j].UpdatedAt) {
+			return runs[i].ID > runs[j].ID
+		}
+		return runs[i].UpdatedAt.After(runs[j].UpdatedAt)
+	})
 	return runs, nil
 }
 

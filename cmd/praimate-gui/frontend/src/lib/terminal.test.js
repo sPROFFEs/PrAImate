@@ -31,3 +31,8 @@ test('terminal recovery refuses ambiguous sessions', () => {
   ]
   assert.equal(findTerminalForChat(terms, chat), null)
 })
+
+test('terminal recovery rejects a lone different CLI even in the same folder', () => {
+  const chat = { ID:'saved', CLIAgent:'codex', WorkspacePath:'/work' }
+  assert.equal(findTerminalForChat([{id:'other', name:'claude', cwd:'/work'}], chat), null)
+})

@@ -1,4 +1,6 @@
 <script>
+  import { focusDialog } from '../lib/focusDialog.js'
+  import { toolLevelsForCli, normalizeToolsForCli } from '../lib/chatTools.js'
   import ModelRefresh from '../lib/ModelRefresh.svelte'
   import { onMount, onDestroy, tick } from 'svelte'
   import { Terminal } from '@xterm/xterm'
@@ -7,19 +9,24 @@
   import { api } from '../lib/api.js'
   import SkillBindingsEditor from '../lib/SkillBindingsEditor.svelte'
   import SkillChoiceDraft from '../lib/SkillChoiceDraft.svelte'
-  import { term, findTerminalForChat } from '../lib/terminal.js'
+  import { term } from '../lib/terminal.js'
   import { terminalRenderers } from '../lib/terminalRenderers.js'
   import { codeReopenPayload } from '../lib/codeReopen.js'
   import { localRoutingUnavailableMessage, supportsLocalRouting } from '../lib/localRouting.js'
   import { localChoice, localChoiceKey } from '../lib/localModelChoice.js'
   import { pendingTerm, showSkillPreparationToast, showConfirm } from '../lib/stores.js'
   import { get } from 'svelte/store'
+  import { sessionList, sessionDeleted } from '../lib/sessionList.js'
+  import SessionMenu from '../lib/SessionMenu.svelte'
+  import { sessionGroup } from '../lib/sessionList.js'
+  let sessionMenu
+  import SessionInfo from '../lib/SessionInfo.svelte'
+  import SessionControls from '../lib/SessionControls.svelte'
+  const list = sessionList('code')
 
-
-  let chats = []
   let workspaceChats = []
   let agentNames = new Map()
-  $: codeChats = chats.filter((c) => c.Settings?.surface === 'code')
+  $: codeChats = $list.rows.filter((c) => c.Settings?.surface === 'code')
 
   function fmtDate(s) {
     if (!s || s.startsWith('0001-')) return ''
@@ -30,46 +37,59 @@
     return agentNames.get(chat.AgentID) || chat.AgentID
   }
 
+  let opening = false
+  let openingMessage = ''
+  let disposed = false
+  let listScroll = 0
+
+  async function withSession(action, message = 'Opening session…') {
+    if (opening || disposed) return
+    opening = true
+    openingMessage = message
+    error = ''
+    listScroll = document.querySelector('.main')?.scrollTop || 0
+    try { await action() }
+    catch (e) { error = String(e) }
+    finally { opening = false }
+  }
+
   async function remove(chat) {
     const ok = await showConfirm({
-      title: 'Delete Code Session',
-      message: `Delete code session "${chat.Title || chat.WorkspacePath}"? This will permanently remove its record.`
+      title: 'Delete Code session?',
+      message: `Stop the terminal and permanently delete "${chat.Title || chat.WorkspacePath}" and its saved history? Project files are kept.`,
+      confirmLabel: 'Delete session'
     })
     if (!ok) return
-    try {
+    await withSession(async () => {
+      const live = (await api.listTerminalSessions() || []).find(t => t.chatId === chat.ID)
+      if (live) { await term.close(live.id); terminalRenderers.dispose(live.id) }
       await api.deleteChat(chat.ID)
-      await load()
-    } catch (e) {
-      error = String(e)
-    }
+      sessionDeleted(chat.ID)
+    }, 'Deleting session…')
   }
 
-  async function reopenCode(chat) {
-    const terms = (await api.listTerminalSessions().catch(() => [])) || []
-    const live = findTerminalForChat(terms, chat)
-    if (live) {
-      if (detachedTerms.has(live.id)) {
-        error = 'This terminal is open in a detached window. Close that window to reattach it here.'
-        return
+  function reopenCode(chat) {
+    return withSession(async () => {
+      const terms = await api.listTerminalSessions() || []
+      const live = terms.find(t => t.chatId === chat.ID)
+      if (live) {
+        if (detachedTerms.has(live.id)) throw new Error('Close the detached terminal window to reattach it here.')
+        await api.bindChatToTerminal(live.id, chat.ID)
       }
-      try { await api.bindChatToTerminal(live.id, chat.ID) } catch {}
-      attachPending(codeReopenPayload(chat, live.id))
-      return
-    }
-    attachPending(codeReopenPayload(chat))
+      await attachPending(codeReopenPayload(chat, live?.id))
+    })
   }
 
-  async function openWorkspace(wc) {
-    attachPending({
-      termId: '',
-      chat: { ID: wc.id, Settings: { skills: [] } },
-      cli: wc.agent,
-      cwd: wc.sandbox,
+  function openWorkspace(wc) {
+    return withSession(async () => {
+      const live = (await api.listTerminalSessions() || []).find(t => t.chatId === wc.id)
+      if (live && detachedTerms.has(live.id)) throw new Error('Close the detached terminal window to reattach it here.')
+      const result = live ? { termId: live.id, cli: wc.agent, cwd: wc.sandbox } : await api.openWorkspaceChat(wc.id)
+      await attachPending({ ...result, label: wc.label })
     })
   }
 
   let agents = []
-  let runtimeModes = {}
   let error = ''
 
   // PrAImate Code bundled CLI install state
@@ -97,15 +117,7 @@
   let cfgSaving = false
   let mcpServers = []
 
-  function toolLevelsForCli(c) {
-    if (c === 'claude' || c === 'openclaude') return [{id:'',label:'Safe',hint:''}, {id:'ask',label:'Ask',hint:''}, {id:'edits',label:'Edits',hint:''}, {id:'full',label:'Full',hint:''}]
-    if (c === 'opencode' || c === 'praimate-code') return [{id:'plan',label:'Plan',hint:''}, {id:'',label:'Build',hint:''}, {id:'full',label:'Full',hint:''}]
-    return [{id:'',label:'Safe',hint:''}, {id:'ask',label:'Ask',hint:''}, {id:'edits',label:'Edits',hint:''}, {id:'full',label:'Full',hint:''}]
-  }
-  function normalizeToolsForCli(c, t) {
-    if (c === 'opencode' || c === 'praimate-code') return t === 'plan' || t === 'full' ? t : ''
-    return t || ''
-  }
+
   function cfgCliChanged() {
     cfg.tools = normalizeToolsForCli(cfg.cli, cfg.tools)
     cfg.model = ''
@@ -125,13 +137,12 @@
       suggestions: [], modelLoading: true,
       mcps: (chat.Settings?.mcp_servers || []).slice(),
     }
-    if (clis.length === 0) api.listCLIs().then(r => clis = r || []).catch(() => {})
     const requestedConfig = cfg
     api.listCLIModels(chat.CLIAgent).then(r => { if (cfg === requestedConfig && cfg.cli === chat.CLIAgent) { cfg.suggestions = r || []; cfg.modelLoading = false } }).catch(() => { if (cfg === requestedConfig && cfg.cli === chat.CLIAgent) cfg.modelLoading = false })
     api.mcpServers().then(r => { mcpServers = (r || []).filter(s => s.enabled) }).catch(() => {})
   }
   async function saveConfig() {
-    if (!cfg) return
+    if (!cfg || cfgSaving) return
     cfgSaving = true; error = ''
     try {
       await api.updateChatConfig(cfg.chat.ID, cfg.cli, cfg.model.trim(), normalizeToolsForCli(cfg.cli, cfg.tools), cfg.localEndpoint.trim(), cfg.localApiKey, cfg.localModel.trim())
@@ -144,7 +155,7 @@
       }
       await api.setChatMCPServers(cfg.chat.ID, cfg.mcps || [])
       cfg = null
-      await load()
+      await list.load()
     } catch (e) { error = String(e) } finally { cfgSaving = false }
   }
 
@@ -154,8 +165,6 @@
   let modelLoadSeq = 0
   $: selectedCliInfo = clis.find((c) => c.id === cli)
   $: modelSupported = !!selectedCliInfo?.modelHint
-  $: terminalAgents = agents.filter((a) => runtimeModes[a.id]?.mode === 'native' && (!a.surfaces?.length || a.surfaces.includes('terminal')))
-
   // Local LLM (Settings → Local LLM). useLocal routes the session at the
   // configured endpoint; localModel picks from its live model list.
   let localOpt = null // { configured, endpoint, hasApiKey, models[], error }
@@ -174,7 +183,7 @@
     finally { if (seq === modelLoadSeq) modelLoading = false }
   }
   // Refresh model suggestions whenever the chosen CLI changes.
-  $: if (cli) { loadModels() }
+  $: if (cli && (cleanSetup || agent) && !started) { loadModels() }
 
   async function checkCode() {
     try { codeInstalled = await api.praimateCodeInstalled() } catch { codeInstalled = false }
@@ -233,56 +242,33 @@
   let xterm = null
   let renderer = null
 
-  async function load() {
-    try {
-      const [loadedChats, loadedAgents] = await Promise.all([
-        api.listChats(),
-        api.listAgents().catch(() => []),
-      ])
-      chats = loadedChats || []
-      agents = loadedAgents || []
-      agentNames = new Map(agents.map((a) => [a.id, a.name || a.id]))
-      const configs = await Promise.all(loadedAgents.map(async (agent) => {
-        try { return [agent.id, await api.agentRuntimeConfig(agent.id)] }
-        catch { return [agent.id, { mode: 'invalid' }] }
-      }))
-      runtimeModes = Object.fromEntries(configs)
-    } catch (e) {
-      error = String(e)
-    }
-    try {
-      workspaceChats = (await api.listWorkspaceChats()) || []
-    } catch {
-      workspaceChats = []
-    }
-    try {
-      clis = (await api.listCLIs()) || []
-      // Default the clean-session CLI to the first installed one.
-      if (!cli) {
-        const firstAvail = clis.find((c) => c.available)
-        cli = firstAvail ? firstAvail.id : (clis[0]?.id ?? 'claude')
-      }
-    } catch { /* clis stay empty; the select still works with defaults */ }
-    try { localOpt = await api.localLLMModels() } catch { localOpt = null }
-  }
-
-  function pick(a) {
-    agent = a
-    cli = (a.supports && a.supports[0]) || 'claude'
-    model = ''
-    error = ''
-    initialSkillChoices = null
+  function load() {
+    list.load()
+    api.listAgents().then(items => {
+      agents = items || []
+      agentNames = new Map(agents.map(a => [a.id, a.name || a.id]))
+    }).catch(() => {})
+    api.listWorkspaceChats().then(items => { workspaceChats = items || [] }).catch(() => {})
+    api.localLLMModels().then(items => { localOpt = items }).catch(() => {})
+    api.listCLIs().then(items => {
+      clis = items || []
+      if (!cli) cli = clis.find(c => c.available)?.id || clis[0]?.id || ''
+    }).catch(e => { error = String(e) })
   }
 
   // Start a clean session — no agent persona, just CLI + model + folder.
   function newClean() {
+    sessionName = ''
+    useLocal = false
+    localEndpoint = ''
+    localModel = ''
     agent = null
     model = ''
     error = ''
     initialSkillChoices = null
     if (!cli) {
       const firstAvail = clis.find((c) => c.available)
-      cli = firstAvail ? firstAvail.id : (clis[0]?.id ?? 'claude')
+      cli = firstAvail ? firstAvail.id : (clis[0]?.id ?? '')
     }
     cleanSetup = true
   }
@@ -307,7 +293,9 @@
     }
   }
 
-  async function launch() {
+  function launch() { return withSession(startSession) }
+
+  async function startSession() {
     if (!cwd) { error = 'Pick a project folder first.'; return }
     if (!cli) { error = 'Pick a CLI first.'; return }
     const local = useLocal && localOpt?.configured
@@ -333,7 +321,7 @@
       error = String(e)
       return
     }
-    sessionLabel = (agent ? agent.name : cli) + (local ? ' · local' : '')
+    sessionLabel = sessionName.trim() || (agent ? agent.name : cli) + (local ? ' · local' : '')
     // Persist and bind before yielding control, otherwise a quick navigation
     // can leave a live PTY that the Sessions panel cannot find again.
     try {
@@ -356,6 +344,7 @@
   }
 
   async function mountXterm() {
+    if (disposed || !el) return
     const id = termId
     const chatID = sessionChatId
     renderer = terminalRenderers.acquire(id, () => {
@@ -392,6 +381,12 @@
     termId = null
   }
 
+  async function returnToList() {
+    await list.load()
+    await tick()
+    if (!disposed && !started) document.querySelector('.main')?.scrollTo({ top: listScroll })
+  }
+
   function reset() {
     teardown(true)
     cleanSetup = false
@@ -399,6 +394,8 @@
     exited = false
     sessionChatId = ''
     sessionSkills = []
+    agent = null
+    returnToList()
   }
 
   async function detachTerminal() {
@@ -414,6 +411,8 @@
       exited = false
       sessionChatId = ''
       sessionSkills = []
+      agent = null
+      returnToList()
     } catch (e) {
       error = String(e)
     }
@@ -425,6 +424,8 @@
   // The Sessions panel signals "PTY is gone" by setting termId=''; we
   // launch with the native resume selector in that case.
   async function attachPending(p) {
+    if (disposed) return
+    model = p.localModel || p.model || ''
     sessionLabel = p.label
     cli = p.cli
     cwd = p.cwd
@@ -434,6 +435,7 @@
       try { sessionSkills = (await api.chatSkills(sessionChatId)) || [] } catch { sessionSkills = [] }
       await notifyTerminalSkills(sessionChatId)
     }
+    if (disposed) return
     if (p.termId) {
       // Live PTY — just reattach xterm to the existing stream.
       termId = p.termId
@@ -478,6 +480,10 @@
   }
 
   onMount(() => {
+    const stopWatching = list.watch(id => {
+      if (sessionChatId === id) reset()
+      if (cfg?.chat.ID === id) cfg = null
+    }, () => !started)
     load()
     checkCode()
     api.detachedWindows().then((items) => {
@@ -485,34 +491,35 @@
     }).catch(() => {})
     // Live install/compile output for the PrAImate Code card.
     if (typeof window !== 'undefined' && window.runtime?.EventsOn) {
-      window.runtime.EventsOn('praimate:install', (ev) => {
+      unsubInstall = window.runtime.EventsOn('praimate:install', (ev) => {
         if (ev?.cli === 'praimate-code' || ev?.cli === 'build:praimate-code') {
           installLog = (installLog ? installLog + '\n' : '') + ev.line
           const lines = installLog.split('\n')
           if (lines.length > 200) installLog = lines.slice(-200).join('\n')
         }
       })
-      unsubInstall = () => window.runtime.EventsOff('praimate:install')
-      window.runtime.EventsOn('praimate:detached-windows', (items) => {
+      unsubInstall ||= () => {}
+      unsubDetached = window.runtime.EventsOn('praimate:detached-windows', (items) => {
         detachedTerms = new Set((items || []).filter((item) => item.kind === 'terminal').map((item) => item.sessionId))
       })
-      unsubDetached = () => window.runtime.EventsOff('praimate:detached-windows')
+      unsubDetached ||= () => {}
     }
     const p = get(pendingTerm)
     if (p) {
       pendingTerm.set(null)
-      attachPending(p)
+      withSession(() => attachPending(p))
     }
+    return stopWatching
   })
   // Page navigation/minimising detaches the renderer but intentionally keeps
   // the PTY alive. Stop/New session are the explicit process-ending actions.
-  onDestroy(() => { unsubInstall(); unsubDetached(); teardown(false) })
+  onDestroy(() => { disposed = true; unsubInstall(); unsubDetached(); teardown(false) })
 </script>
 
 <div class="row" style="margin-bottom:4px">
   <h1 class="grow" style="margin:0">Code</h1>
   {#if !started && !cleanSetup}
-    <button class="btn primary" on:click={newClean}>+ New session</button>
+    <button class="btn primary" disabled={opening} on:click={newClean}>+ New session</button>
   {/if}
 </div>
 <p class="subtitle">Run a CLI live in a project folder — the real tool, with streaming, tool calls, and file edits. Start a clean session on any CLI/model, or launch an agent persona.</p>
@@ -551,8 +558,8 @@
     <!-- New clean session modal -->
     <!-- svelte-ignore a11y-click-events-have-key-events -->
     <!-- svelte-ignore a11y-no-static-element-interactions -->
-    <div class="modal-backdrop" on:click|self={() => (cleanSetup = false)}>
-      <div class="modal-content" role="dialog" aria-modal="true" style="max-width:620px; max-height:88vh; overflow-y:auto">
+    <div class="modal-backdrop" on:click|self={() => !opening && (cleanSetup = false)}>
+      <div class="modal-content" role="dialog" aria-modal="true" aria-label="New Code session" use:focusDialog={{onClose: () => !opening && (cleanSetup = false)}} style="max-width:620px; max-height:88vh; overflow-y:auto">
         <h2 style="margin:0 0 4px">New code session</h2>
         <div class="card-sub" style="margin-bottom:12px">Run a CLI live in your project folder — no agent persona or context file is written. Pick the CLI and (optionally) the model.</div>
         <label class="lbl">Session Name (optional)</label>
@@ -614,36 +621,33 @@
         <SkillChoiceDraft bind:choices={initialSkillChoices} />
         {#if error}<div class="banner error-banner" role="alert" style="margin-top:12px">{error}</div>{/if}
         <div class="row" style="margin-top:16px; justify-content:flex-end">
-          <button class="btn" on:click={() => { cleanSetup = false; error = '' }}>Cancel</button>
-          <button class="btn primary" on:click={launch} disabled={!cwd || !cli}>Launch {cli || 'CLI'}</button>
+          <button class="btn" disabled={opening} on:click={() => { cleanSetup = false; error = '' }}>Cancel</button>
+          <button class="btn primary" on:click={launch} disabled={opening || !cwd || !cli}>Launch {cli || 'CLI'}</button>
         </div>
       </div>
     </div>
   {:else if !agent}
+  <SessionControls {list} label="Search Code sessions" />
+  {#if opening}<div class="card-sub" role="status">{openingMessage}</div>{/if}
+  {#if !codeChats.length && !$list.loading && !$list.query && !$list.status && !$list.error}
+    <div class="empty">No Code sessions yet. Choose “New session” to open a terminal.</div>
+  {/if}
   {#if codeChats.length > 0}
-    <h1 style="font-size:16px; margin-top:24px">Code sessions</h1>
-    <p class="subtitle">Live CLI sessions in a project folder. Reopen reattaches the same running process and restores its terminal history.</p>
-    {#each codeChats as chat}
-      <div class="card row">
-        <div class="grow">
-          <div class="card-title">{chat.Title || chat.WorkspacePath}</div>
-          <div class="card-sub mono">
-            {chat.WorkspacePath} <br/>
-            {chat.CLIAgent}
-            {#if chat.AgentID} · Agent: {agentName(chat)}{/if}
-            {#if chat.Settings?.local?.endpoint}· local {chat.Settings.local.model || chat.Settings.local.endpoint}
-            {:else if chat.Settings?.model}· {chat.Settings.model}{/if}
-            · {fmtDate(chat.UpdatedAt)}
-          </div>
-        </div>
-        <button class="btn primary" on:click={() => reopenCode(chat)}>Reopen</button>
-        <button class="btn" on:click={() => openConfig(chat)}>Edit</button>
-        <button class="btn danger" on:click={() => remove(chat)}>Delete</button>
+    <SessionMenu bind:this={sessionMenu} {list} {remove} />
+    {#each codeChats as chat, index (chat.ID)}
+      {#if !index || sessionGroup(chat) !== sessionGroup(codeChats[index - 1])}
+        <h2 class="session-group">{sessionGroup(chat)}</h2>
+      {/if}
+      <div class="card row session-row" role="group" on:contextmenu|preventDefault={() => !opening && sessionMenu.open(chat)}>
+        <SessionInfo {chat} activity={$list.activity[chat.ID]} agent={chat.AgentID ? agentName(chat) : ''} disabled={opening} on:click={() => reopenCode(chat)} />
+        <button class="btn primary" disabled={opening} on:click={() => reopenCode(chat)}>{$list.activity[chat.ID] ? 'Attach' : 'Reopen'}</button>
+        <button class="btn" disabled={opening} on:click={() => openConfig(chat)}>Edit</button>
+        <button class="btn" disabled={opening} aria-haspopup="dialog" aria-label={'Actions for ' + (chat.Title || chat.ID)} title="Session actions" on:click={() => sessionMenu.open(chat)}>•••</button>
       </div>
     {/each}
   {/if}
 
-  {#if workspaceChats.length > 0}
+  {#if workspaceChats.length > 0 && !$list.query && !$list.status}
     <h1 style="font-size:16px; margin-top:24px">Workspace chats</h1>
     <p class="subtitle">Existing workpath-based chats. Open one to resume its CLI session in the Code terminal.</p>
     {#each workspaceChats as wc}
@@ -654,7 +658,7 @@
             {wc.agent}{#if wc.template} · {wc.template}{/if} · {fmtDate(wc.lastUsed)}
           </div>
         </div>
-        <button class="btn" on:click={() => openWorkspace(wc)}>Open in Code</button>
+        <button class="btn" disabled={opening} on:click={() => openWorkspace(wc)}>Open in Code</button>
       </div>
     {/each}
   {/if}
@@ -683,7 +687,7 @@
     </div>
     <SkillChoiceDraft bind:choices={initialSkillChoices} />
     <div style="margin-top:16px">
-      <button class="btn primary" on:click={launch} disabled={!cwd}>Launch {cli} here</button>
+      <button class="btn primary" on:click={launch} disabled={opening || !cwd}>Launch {cli} here</button>
     </div>
     <p class="card-sub" style="margin-top:10px">
       PrAImate writes the agent's instructions into the folder's context
@@ -717,11 +721,11 @@
 
 {#if cfg}
   <!-- svelte-ignore a11y-no-static-element-interactions -->
-  <div class="picker-backdrop" on:click={() => (cfg = null)}>
-    <div class="picker" on:click|stopPropagation role="dialog" style="max-width:640px; max-height:90vh; overflow-y:auto; display:flex; flex-direction:column;">
+  <div class="picker-backdrop" on:click|self={() => !cfgSaving && (cfg = null)}>
+    <div class="picker" role="dialog" aria-modal="true" aria-label="Session settings" use:focusDialog={{onClose: () => !cfgSaving && (cfg = null)}} style="max-width:640px; max-height:90vh; overflow-y:auto; display:flex; flex-direction:column;">
       <div class="picker-head">
         <strong class="grow">Settings — {cfg.chat.Title || cfg.chat.WorkspacePath}</strong>
-        <button class="picker-x" on:click={() => (cfg = null)}>×</button>
+        <button class="picker-x" aria-label="Close settings" disabled={cfgSaving} on:click={() => !cfgSaving && (cfg = null)}>×</button>
       </div>
       <div class="picker-body grow" style="padding:16px;">
         <div class="card-sub" style="margin-bottom:12px;">Switching the CLI starts a fresh session on the next message; the history stays.</div>
@@ -806,7 +810,7 @@
         {/if}
       </div>
       <div class="picker-foot" style="justify-content:flex-end;">
-        <button class="btn" on:click={() => (cfg = null)}>Cancel</button>
+        <button class="btn" on:click={() => !cfgSaving && (cfg = null)}>Cancel</button>
         <button class="btn primary" on:click={saveConfig} disabled={cfgSaving}>{cfgSaving ? 'Saving…' : 'Save'}</button>
       </div>
     </div>

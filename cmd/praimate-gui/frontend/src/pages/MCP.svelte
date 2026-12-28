@@ -31,6 +31,8 @@
   let showImport = false
   let importJSON = ''
   let importing = false
+  let saving = false
+  let toggling = new Set()
 
   // probe / test state
   let probing = {} // id -> boolean
@@ -82,9 +84,11 @@
   }
 
   async function saveCustom() {
+    if (saving) return
     if (!cName.trim()) { error = 'Local MCP needs a name'; return }
     const command = cTransport === 'stdio' ? cCommand.trim() : ''
     const url = cTransport === 'stdio' ? '' : cURL.trim()
+    saving = true
     try {
       if (editingID) {
         await api.updateMCPServer(editingID, cName.trim(), cTransport, command, url, cEnv, cHeaders)
@@ -95,7 +99,7 @@
       await load()
     } catch (e) {
       error = String(e)
-    }
+    } finally { saving = false }
   }
 
   async function load() {
@@ -109,7 +113,10 @@
   }
 
   async function toggle(s) {
+    if (toggling.has(s.id)) return
+    toggling = new Set(toggling).add(s.id)
     try { await api.setMCPEnabled(s.id, !s.enabled); await load() } catch (e) { error = String(e) }
+    finally { toggling.delete(s.id); toggling = new Set(toggling) }
   }
 
   async function remove(s) {
@@ -232,7 +239,7 @@
     <label class="lbl" for="mcp-environment" style="margin-top:8px">Environment variables (KEY=VALUE per line)</label>
     <textarea id="mcp-environment" class="field mono" rows="3" bind:value={cEnv} placeholder="GITHUB_TOKEN=...&#10;API_KEY=..."></textarea>
     <div class="row" style="margin-top:12px">
-      <button class="btn primary" on:click={saveCustom}>{editingID ? 'Save changes' : 'Add server'}</button>
+      <button class="btn primary" disabled={saving} on:click={saveCustom}>{editingID ? 'Save changes' : 'Add server'}</button>
       {#if editingID}<button class="btn" on:click={resetForm}>Cancel</button>{/if}
     </div>
   </div>
@@ -260,7 +267,7 @@
               class="btn sm"
               class:primary={!s.enabled}
               aria-label={`${s.enabled ? 'Disable' : 'Enable'} ${s.name}`}
-              on:click={() => toggle(s)}>
+              disabled={toggling.has(s.id)} on:click={() => toggle(s)}>
               {s.enabled ? 'Disable' : 'Enable'}
             </button>
             <button class="btn sm" on:click={() => edit(s)}>Edit</button>

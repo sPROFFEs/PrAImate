@@ -34,7 +34,7 @@ test('Studio owns studio-session navigation and Chats excludes its rows', () => 
 
 test('Studio editor settings hydrate session metadata before opening', () => {
   assert.match(editor, /async function openConfig\(\)[\s\S]*const currentChat = chat \|\| await loadChat\(\)/)
-  assert.match(editor, /async function loadChat\(\)[\s\S]*api\.listChats\(\)[\s\S]*chat = \(chats \|\| \[\]\)\.find/)
+  assert.match(editor, /async function loadChat\(\)[\s\S]*api\.sessionByID\(chatId\)[\s\S]*chat = current \|\| chat/)
   assert.doesNotMatch(editor, /function openConfig\(\) \{\s*if \(!chat\) return/)
   assert.match(editor, /const chatReady = loadChat\(\)[\s\S]*await loadTree\(\)[\s\S]*await chatReady/)
   assert.match(editor, /api\.studioListCLIs\(\)/)
@@ -64,7 +64,7 @@ test('editing a chat loads local LLM options without requiring New chat first', 
 
 test('returning to Chats keeps the list hidden while the conversation is restored', () => {
   assert.match(chats, /let restoringChat = Boolean\(\$openChatId\)/)
-  assert.match(chats, /loadWorkspaceChats\(\)\s+await loadChats\(\)[\s\S]*if \(chat\) await open\(chat\)\s+\} finally \{\s+restoringChat = false/)
+  assert.match(chats, /await loadChats\(\)[\s\S]*api\.sessionByID\(id\)[\s\S]*if \(chat\) await open\(chat\)[\s\S]*\} finally \{\s+restoringChat = false/)
   assert.match(chats, /\{#if selected\}\s+<section class="chat-view"[\s\S]*<\/section>\s+\{:else if restoringChat\}\s+<div[^>]*role="status"[^>]*>Opening conversation…<\/div>\s+\{:else\}\s+<div[^>]*>\s+<h1[^>]*>Chats<\/h1>/)
 })
 
@@ -161,7 +161,8 @@ test('detached mode is resolved before database unlock and heavy pages are lazy-
 
 test('fresh-install backup restore happens before database password creation', () => {
   assert.ok(app.indexOf('firstRun = await api.firstRun()') < app.indexOf('databaseLock = await api.databaseLockStatus()'))
-  assert.match(app, /firstRun\?\.needed && firstRun\?\.beforeUnlock[\s\S]*<Setup/)
+  const beforeUnlock = app.slice(app.indexOf('firstRun?.needed && firstRun?.beforeUnlock'), app.indexOf('!databaseLock.unlocked'))
+  assert.match(beforeUnlock, /await import\('\.\/pages\/Setup\.svelte'\)[\s\S]*this=\{setup.default\}[\s\S]*on:done=\{setupDone\}/)
   assert.ok(app.indexOf('firstRun?.needed && firstRun?.beforeUnlock') < app.indexOf('!databaseLock.unlocked'))
   assert.match(app, /async function setupDone\(\)[\s\S]*databaseLock = await api\.databaseLockStatus\(\)/)
 })

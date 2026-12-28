@@ -268,3 +268,17 @@ func environmentByKey(env []string) map[string]string {
 	}
 	return out
 }
+
+func TestCodeSessionRejectsDuplicatePTYAndLiveDelete(t *testing.T) {
+	tm := &termManager{sessions: map[string]*termSession{"one": {id: "one", chatID: "saved"}, "two": {id: "two"}}}
+	if err := tm.bindChat("two", "saved"); err == nil {
+		t.Fatal("duplicate binding allowed")
+	}
+	app := &App{terms: tm}
+	if id, err := app.StartTerminalForChat("saved", true); id != "one" || err != nil {
+		t.Fatalf("resume: %q, %v", id, err)
+	}
+	if err := app.DeleteChat("saved"); err == nil || !strings.Contains(err.Error(), "running terminal") {
+		t.Fatalf("delete: %v", err)
+	}
+}

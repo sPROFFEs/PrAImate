@@ -1,10 +1,13 @@
 <script>
+  import { transcript } from '../lib/transcript.js'
+  import HistoryControls from '../lib/HistoryControls.svelte'
+  import { focusDialog } from '../lib/focusDialog.js'
   import ModelRefresh from '../lib/ModelRefresh.svelte'
   import { isWorkerRun } from '../lib/workerActivity.js'
   import VoiceButton from '../lib/VoiceButton.svelte'
   import { onMount, onDestroy, tick } from 'svelte'
   import { api, onChatStream, onApproval } from '../lib/api.js'
-  import { activePage, pageRevision, openChatId, pendingTerm, showSkillDeliveryToast, showConfirm } from '../lib/stores.js'
+  import { openChatId, showSkillDeliveryToast, showConfirm } from '../lib/stores.js'
   import SkillBindingsEditor from '../lib/SkillBindingsEditor.svelte'
   import SkillChoiceDraft from '../lib/SkillChoiceDraft.svelte'
   import { renderMarkdown } from '../lib/markdown.js'
@@ -14,20 +17,29 @@
   import { hideChatActivity } from '../lib/chatActivityPref.js'
   import { applyLiveChatEvent, restoreLiveChat } from '../lib/chatLiveState.js'
   import { toolLevelsForCli, normalizeToolsForCli } from '../lib/chatTools.js'
-  import { findTerminalForChat } from '../lib/terminal.js'
+  import SessionMenu from '../lib/SessionMenu.svelte'
+  import { sessionGroup } from '../lib/sessionList.js'
+  let sessionMenu
+  import SessionInfo from '../lib/SessionInfo.svelte'
+  import SessionControls from '../lib/SessionControls.svelte'
+  import { sessionList, sessionDeleted, saveDraft, readDraft } from '../lib/sessionList.js'
   import { localRoutingUnavailableMessage, supportsLocalRouting } from '../lib/localRouting.js'
   import { localChoice, localChoiceKey } from '../lib/localModelChoice.js'
   import { buildRanges, paintHighlights, clearHighlights, stepIndex, counterLabel, shouldOpenFind } from '../lib/chatSearch.js'
 
 
-  let chats = []
-  let agents = []
+  const list = sessionList('chat')
   let agentNames = new Map()
-  let workspaceChats = []
+  let listScroll = 0
+  let forgotten = ''
+  function rememberDraft() {
+    if (selected && selected.ID !== forgotten) saveDraft(selected.ID, draft, attachments)
+  }
   let error = ''
   let threadErrors = {}
   let selected = null
   let restoringChat = Boolean($openChatId)
+  const timeline = transcript(api)
   let messages = []
   let draft = ''
   let sending = false
@@ -60,8 +72,8 @@
       const snapshot = await api.chatLiveState(id).catch(() => null)
       const activeIDs = snapshot ? [] : (await api.activeChatIDs().catch(() => null)) || []
       if (!current()) return
-      const history = (await api.chatMessages(id)) || []
-      if (!current()) return
+      const history = await timeline.load(id, findOpen ? 'find' : 'refresh')
+      if (!current() || !history) return
       messages = history
       if (snapshot) liveView = restoreLiveChat(snapshot, request.events)
       else if (!activeIDs.includes(id) && !request.events.length) liveView = null
@@ -77,14 +89,15 @@
   }
   function isOpenCodeLikeCli(cli) { return cli === 'opencode' || cli === 'praimate-code' }
 
-  function supportsNativeTerminalResume(cli) {
-    return ['claude', 'openclaude', 'codex', 'opencode', 'praimate-code', 'praimate-cli'].includes(cli)
-  }
-
   // Escalation hint: when the last reply shows denied/failed tool calls
   // and the chat isn't already at Full, offer a one-click level bump —
   // the "approve and retry" affordance for CLIs without mid-turn asks.
-  $: lastAssistant = [...messages].reverse().find((m) => m.Role === 'assistant')
+  function latestReply(history) {
+    for (let i = history.length - 1; i >= 0; i--) {
+      if (history[i].Role === 'assistant') return history[i]
+    }
+  }
+  $: lastAssistant = latestReply(messages)
   $: deniedTools = (lastAssistant?.Meta?.activity || []).some((t) => (t.type === 'tool' || t.tool) && t.ok === false)
 
   // New clean chat (CLI + model + tools, no agent)
@@ -115,90 +128,19 @@
   let cfg = null // {chat, cli, model, tools, local*, suggestions}
   let cfgSaving = false
 
-  // Search across titles and message content.
-  let search = ''
-  let searchResults = null
-  let searchTimer
-  function onSearchInput() {
-    clearTimeout(searchTimer)
-    const q = search.trim()
-    if (!q) { searchResults = null; return }
-    searchTimer = setTimeout(async () => {
-      try {
-        searchResults = (await api.searchChats(q)) || []
-      } catch (e) {
-        error = String(e)
-      }
-    }, 250)
-  }
-  $: shownChats = searchResults ?? chats
-  // Studio and Code sessions have dedicated tabs. A Studio transcript can
-  // still be opened here explicitly, but these rows never pollute Chats.
-  $: regularChats = shownChats.filter((c) => c.Settings?.surface !== 'studio' && c.Settings?.surface !== 'code' && c.Settings?.surface !== 'agent-helper' && c.Settings?.surface !== 'workflow' && c.Settings?.surface !== 'workers')
+  $: regularChats = $list.rows.filter(c => c.Settings?.surface !== 'studio' && c.Settings?.surface !== 'code' && c.Settings?.surface !== 'agent-helper' && c.Settings?.surface !== 'workflow' && c.Settings?.surface !== 'workers')
 
   function agentName(chat) {
     if (!chat?.AgentID) return ''
     return agentNames.get(chat.AgentID) || chat.AgentID
   }
 
-  // Reopen a code session: reattach its live PTY when possible. The Code
-  // page starts and re-binds a replacement only when that process is gone.
-  async function reopenCode(chat) {
-    error = ''
-    try {
-      const l = chat.Settings?.local
-      const terms = (await api.listTerminalSessions().catch(() => [])) || []
-      const live = findTerminalForChat(terms, chat)
-      if (live && !live.chatId) {
-        await api.bindChatToTerminal(live.id, chat.ID)
-        live.chatId = chat.ID
-      }
-      pendingTerm.set({
-        termId: live?.id || '', chatId: chat.ID,
-        agentId: chat.AgentID || '', agentName: agentName(chat),
-        cli: chat.CLIAgent, cwd: chat.WorkspacePath,
-        label: (agentName(chat) || chat.CLIAgent || 'CLI') + (l?.endpoint ? ' · local' : ''),
-        model: chat.Settings?.model || '',
-        localEndpoint: l?.endpoint || '', localApiKey: l?.api_key || '', localModel: l?.model || '',
-        skills: chat.Settings?.skills || [],
-        note: live
-          ? 'reattached to the running session'
-          : supportsNativeTerminalResume(chat.CLIAgent)
-            ? 'previous PTY ended — resumed the most recent native session in this folder'
-            : 'previous PTY ended — this CLI has no automatic native resume; started a new process with the archived transcript above',
-      })
-      activePage.set('code')
-      pageRevision.update((n) => n + 1)
-    } catch (e) {
-      error = String(e)
-    }
-  }
-
-  function load() {
-    return Promise.all([loadChats(), loadWorkspaceChats()])
-  }
-
+  const load = () => list.load()
   async function loadChats() {
-    try {
-      const [loadedChats, loadedAgents] = await Promise.all([
-        api.listChats(),
-        api.listAgents().catch(() => []),
-      ])
-      chats = loadedChats || []
-      agents = loadedAgents || []
-      agentNames = new Map(agents.map((a) => [a.id, a.name || a.id]))
-      error = ''
-    } catch (e) {
-      error = String(e)
-    }
-  }
-
-  async function loadWorkspaceChats() {
-    try {
-      workspaceChats = (await api.listWorkspaceChats()) || []
-    } catch {
-      workspaceChats = []
-    }
+    api.listAgents().then(items => {
+      agentNames = new Map((items || []).map(a => [a.id, a.name || a.id]))
+    }).catch(() => {})
+    await load()
   }
 
   function ensureLocalOptions() {
@@ -285,7 +227,7 @@
   }
 
   async function saveConfig() {
-    if (!cfg) return
+    if (!cfg || cfgSaving) return
     cfgSaving = true
     error = ''
     try {
@@ -305,7 +247,7 @@
       const id = cfg.chat.ID
       cfg = null
       await load()
-      const fresh = chats.find((x) => x.ID === id)
+      const fresh = $list.rows.find(x => x.ID === id) || (selected?.ID === id && await api.sessionByID(id))
       if (selected?.ID === id && fresh) {
         selected = fresh
         toolsLevel = normalizeToolsForCli(fresh.CLIAgent, fresh.Settings?.tools)
@@ -385,31 +327,13 @@
       if (newMCPs.length) await api.setChatMCPServers(chat.ID, newMCPs)
       if (newSkillChoices !== null) await api.saveChatSkillChoicesV2(chat.ID, newSkillChoices)
       creating = false
-      await load()
-      const c = chats.find((x) => x.ID === chat.ID) || chat
+      await list.load(0)
+      const c = $list.rows.find(x => x.ID === chat.ID) || await api.sessionByID(chat.ID)
       await open(c)
     } catch (e) {
       error = String(e)
     } finally {
       starting = false
-    }
-  }
-
-  async function openWorkspace(wc) {
-    error = ''
-    try {
-      const res = await api.openWorkspaceChat(wc.id)
-      pendingTerm.set({
-        termId: res.termId,
-        cli: res.cli,
-        cwd: res.cwd,
-        label: wc.label,
-        note: res.note,
-      })
-      activePage.set('code')
-      pageRevision.update((n) => n + 1)
-    } catch (e) {
-      error = String(e)
     }
   }
 
@@ -419,13 +343,18 @@
       return
     }
     if (selected?.ID !== chat.ID) {
+      if (!selected) listScroll = document.querySelector('.main')?.scrollTop || 0
+      timeline.reset()
+      rememberDraft()
+      const saved = readDraft(chat.ID)
+      draft = saved.text
+      attachments = saved.attachments
       threadSync = null
       liveView = null
       stream = null
       sending = false
       messages = []
       approvals = []
-      attachments = []
     }
     selected = chat
     openChatId.set(chat.ID)
@@ -435,7 +364,18 @@
     if (!disposed && selected?.ID === chat.ID) await scrollToBottom(true)
   }
 
+  function returnToList() {
+    load().then(async () => {
+      await tick()
+      if (!disposed && !selected) document.querySelector('.main')?.scrollTo({ top: listScroll })
+    })
+  }
+
   function back() {
+    rememberDraft()
+    timeline.reset()
+    findOpen = false
+    clearHighlights()
     // Deny anything still pending — leaving the chat must not strand
     // the CLI waiting on an answer.
     for (const ap of approvals) api.resolveApproval(ap.id, false, false).catch(() => {})
@@ -450,13 +390,16 @@
     draft = ''
     attachments = []
     openChatId.set(null)
+    returnToList()
   }
 
   async function setTools(level) {
     if (!selected) return
     try {
       const next = normalizeToolsForCli(selected.CLIAgent, level)
-      await api.setChatTools(selected.ID, next)
+      const id = selected.ID
+      await api.setChatTools(id, next)
+      if (disposed || selected?.ID !== id) return
       toolsLevel = next
       if (selected.Settings) selected.Settings.tools = next
     } catch (e) {
@@ -467,7 +410,9 @@
   async function attach() {
     if (!selected) return
     try {
-      const picked = (await api.pickChatAttachments(selected.ID)) || []
+      const id = selected.ID
+      const picked = (await api.pickChatAttachments(id)) || []
+      if (disposed || selected?.ID !== id) return
       attachments = [...attachments, ...picked]
     } catch (e) {
       error = String(e)
@@ -517,6 +462,8 @@
     const text = compact ? override : draft.trim()
     if ((!text && attachments.length === 0) || sending || threadSync || !selected) return
     const chatID = selected.ID
+    const unsent = draft
+    const priorID = messages.at(-1)?.ID
     ownTurns.add(chatID)
     sending = true
     error = ''
@@ -528,6 +475,7 @@
     // Optimistically show the user's message.
     messages = [...messages, { Role: 'user', Content: text, TS: new Date().toISOString(), _pending: true }]
     if (!compact) {
+      saveDraft(chatID, '', [])
       draft = ''
       attachments = []
     }
@@ -542,10 +490,11 @@
         await api.sendChatStream(chatID, text, staged.map((a) => a.path))
       }
       // Replace the optimistic copy with the persisted pair.
-      const history = await api.chatMessages(chatID)
+      if (selected?.ID !== chatID || disposed) return
+      const history = await timeline.load(chatID, findOpen ? 'find' : 'refresh')
       if (selected?.ID === chatID) messages = history || messages
       if (selected?.ID === chatID) {
-        const refreshed = ((await api.listChats().catch(() => [])) || []).find((chat) => chat.ID === chatID)
+        const refreshed = await api.sessionByID(chatID).catch(() => null)
         if (refreshed && selected?.ID === chatID) {
           selected = refreshed
           showSkillDeliveryToast(refreshed.Settings?.skill_runtime, 'Chat')
@@ -556,14 +505,19 @@
       if (selected?.ID !== chatID) return
       error = threadErrors[chatID]
       try {
-        const history = await api.chatMessages(chatID)
+        if (disposed) return
+        const history = await timeline.load(chatID, findOpen ? 'find' : 'refresh')
         if (selected?.ID === chatID) messages = history || messages.filter((m) => !m._pending)
       } catch {
         if (selected?.ID === chatID) messages = messages.filter((m) => !m._pending)
       }
-      if (!compact && selected?.ID === chatID) attachments = staged
+      if (!compact && !disposed && selected?.ID === chatID && !draft && !attachments.length && messages.at(-1)?.ID === priorID) {
+        draft = unsent
+        attachments = staged
+      }
     } finally {
       ownTurns.delete(chatID)
+      if (!disposed && !selected) load()
       if (selected?.ID === chatID) {
         sending = false
         liveView = null
@@ -587,6 +541,7 @@
       detachedChats = new Set([...detachedChats, chat.ID])
       // Release only this renderer. The authoritative turn, cancel function,
       // and transcript stay in the main Go process.
+      rememberDraft()
       selected = null
       messages = []
       draft = ''
@@ -595,6 +550,7 @@
       sending = false
       stream = null
       openChatId.set(null)
+      returnToList()
     } catch (e) {
       error = String(e)
     }
@@ -648,11 +604,25 @@
     await tick()
     findInput?.focus()
     findInput?.select()
+    if (($timeline.older || $timeline.newer) && !sending) {
+      try {
+        const all = await timeline.load(selected.ID, 'find')
+        if (!findOpen || !all) return
+        messages = all
+        await tick()
+      } catch (e) { error = String(e) }
+    }
     if (findQuery) runFind(false)
   }
 
   function closeFind() {
     findOpen = false
+    if (selected && ($timeline.expanded || $timeline.loading) && !sending && !threadSync) {
+      const id = selected.ID
+      timeline.load(id, 'latest').then(page => {
+        if (page && selected?.ID === id && !sending) { messages = page; scrollToBottom(true) }
+      }).catch(e => error = String(e))
+    }
     clearTimeout(findTimer)
     findRanges = []
     findIndex = -1
@@ -695,13 +665,13 @@
   async function remove(chat) {
     const ok = await showConfirm({
       title: 'Delete Chat',
-      message: `Delete chat "${chat.Title}"? This will permanently remove its messages and transcript.`
+      message: `Delete chat "${chat.Title}"? This stops any running reply and permanently removes its messages and transcript.`
     })
     if (!ok) return
     try {
+      await api.cancelChatTurn(chat.ID)
       await api.deleteChat(chat.ID)
-      if (selected?.ID === chat.ID) back()
-      await load()
+      sessionDeleted(chat.ID)
     } catch (e) {
       error = String(e)
     }
@@ -748,6 +718,10 @@
   }
 
   onMount(async () => {
+    eventUnsubs.push(list.watch(id => {
+      if (selected?.ID === id) { forgotten = id; back() }
+      if (cfg?.chat.ID === id) cfg = null
+    }, () => !selected))
     unsubStream = onChatStream(handleStreamEvent)
     unsubApproval = onApproval(handleApproval)
     if (window.runtime?.EventsOn) {
@@ -767,13 +741,16 @@
     try { detachedChats = new Set(((await api.detachedWindows()) || []).filter(item => item.kind === 'chat').map(item => item.sessionId)) } catch {}
     if (disposed) return
     ensureLocalOptions()
-    loadWorkspaceChats()
     await loadChats()
     if (disposed) return
     // Restore the previous conversation or open one requested by another page.
     try {
-      const chat = chats.find((item) => item.ID === $openChatId)
+      const id = $openChatId
+      const chat = id && ($list.rows.find(item => item.ID === id) || await api.sessionByID(id))
+      if (disposed || id !== $openChatId) return
       if (chat) await open(chat)
+    } catch (e) {
+      if (!disposed) { error = String(e); openChatId.set(null) }
     } finally {
       restoringChat = false
     }
@@ -786,7 +763,7 @@
     clearTimeout(findTimer)
     cancelAnimationFrame(scrollFrame)
     scrollDisposed = true
-    clearTimeout(searchTimer)
+    rememberDraft()
     unsubStream()
     unsubApproval()
     unsubDetached()
@@ -796,11 +773,11 @@
 
 {#if cfg}
   <!-- svelte-ignore a11y-no-static-element-interactions -->
-  <div class="picker-backdrop" on:click={() => (cfg = null)}>
-    <div class="picker" on:click|stopPropagation role="dialog" style="max-width:640px; max-height:90vh; overflow-y:auto; display:flex; flex-direction:column;">
+  <div class="picker-backdrop" on:click|self={() => !cfgSaving && (cfg = null)}>
+    <div class="picker" role="dialog" aria-modal="true" aria-label="Session settings" use:focusDialog={{onClose: () => !cfgSaving && (cfg = null)}} style="max-width:640px; max-height:90vh; overflow-y:auto; display:flex; flex-direction:column;">
       <div class="picker-head">
         <strong class="grow">Chat settings — {cfg.chat.Title}</strong>
-        <button class="picker-x" on:click={() => (cfg = null)}>×</button>
+        <button class="picker-x" aria-label="Close settings" disabled={cfgSaving} on:click={() => !cfgSaving && (cfg = null)}>×</button>
       </div>
       <div class="picker-body grow" style="padding:16px;">
         <div class="card-sub" style="margin-bottom:12px;">Switching the CLI starts a fresh session on the next message; the history stays.</div>
@@ -919,7 +896,7 @@
 
       </div>
       <div class="picker-foot" style="justify-content:flex-end;">
-        <button class="btn" on:click={() => (cfg = null)}>Cancel</button>
+        <button class="btn" on:click={() => !cfgSaving && (cfg = null)}>Cancel</button>
         <button class="btn primary" on:click={saveConfig} disabled={cfgSaving}>{cfgSaving ? 'Saving…' : 'Save'}</button>
       </div>
     </div>
@@ -969,8 +946,9 @@
     </div>
   {/if}
 
-  <div class="thread" bind:this={threadEl} on:scroll={onThreadScroll}>
-    {#if messages.length === 0}
+  <HistoryControls history={timeline} chatID={selected.ID} thread={threadEl} bind:messages bind:error disabled={sending || findOpen || !!threadSync} />
+    <div class="thread" bind:this={threadEl} on:scroll={onThreadScroll}>
+    {#if messages.length === 0 && !threadSync && !$timeline.loading}
       <div class="empty">No messages yet — say something below to begin.</div>
     {/if}
     {#each messages as m}
@@ -1081,23 +1059,15 @@
   </div>
   <p class="subtitle">Conversations persist to the shared database. Start a clean chat on any CLI/model, or use an agent persona from the Agents page.</p>
 
-  <input
-    class="field"
-    style="max-width:420px; margin-bottom:10px"
-    placeholder="Search chats (titles and message content)…"
-    bind:value={search}
-    on:input={onSearchInput} />
-  {#if searchResults !== null}
-    <div class="card-sub" style="margin-bottom:8px">{regularChats.length} chat match(es) for “{search.trim()}”</div>
-  {/if}
+  <SessionControls {list} label="Search chats" messages />
 
   {#if error}<div class="banner">{error}</div>{/if}
 
   {#if creating}
     <!-- svelte-ignore a11y-click-events-have-key-events -->
     <!-- svelte-ignore a11y-no-static-element-interactions -->
-    <div class="modal-backdrop" on:click|self={() => (creating = false)}>
-      <div class="modal-content" role="dialog" aria-modal="true" style="max-width:620px; max-height:88vh; overflow-y:auto">
+    <div class="modal-backdrop" on:click|self={() => !starting && (creating = false)}>
+      <div class="modal-content" role="dialog" aria-modal="true" aria-label="New chat" use:focusDialog={{onClose: () => !starting && (creating = false)}} style="max-width:620px; max-height:88vh; overflow-y:auto">
         <h2 style="margin:0 0 4px">New clean chat</h2>
         <div class="card-sub" style="margin-bottom:12px">A plain conversation with the CLI — no agent persona. Pick the CLI and (optionally) pin the model it should use.</div>
         <label class="lbl">CLI</label>
@@ -1196,7 +1166,7 @@
         <SkillChoiceDraft bind:choices={newSkillChoices} />
         {#if error}<div class="banner error-banner" role="alert" style="margin-top:12px">{error}</div>{/if}
         <div class="row" style="margin-top:16px; justify-content:flex-end">
-          <button class="btn" on:click={() => { creating = false; error = '' }}>Cancel</button>
+          <button class="btn" disabled={starting} on:click={() => { creating = false; error = '' }}>Cancel</button>
           <button class="btn primary" on:click={startClean} disabled={starting || !newCli}>
             {starting ? 'Starting…' : 'Start chat'}
           </button>
@@ -1205,25 +1175,19 @@
     </div>
   {/if}
 
-  {#if regularChats.length === 0 && !creating}
-    <div class="empty">{searchResults !== null ? 'No chats match the search.' : 'No chats yet — press “New chat”, or start one from an agent on the Agents page.'}</div>
+  {#if !regularChats.length && !creating && !$list.loading && !$list.query && !$list.status && !$list.error}
+    <div class="empty">No chats yet. Start a new chat or choose an agent.</div>
   {/if}
-  {#each regularChats as chat}
-    <div class="card row">
-      <div class="grow" style="cursor:pointer" on:click={() => open(chat)} on:keydown={(e) => e.key === 'Enter' && open(chat)} role="button" tabindex="0">
-        <div class="card-title">{chat.Title}</div>
-        <div class="card-sub">
-          {chat.CLIAgent}
-          {#if detachedChats.has(chat.ID)} · detached window{/if}
-          {#if chat.AgentID} · Agent: {agentName(chat)}{/if}
-          {#if chat.Settings?.model} · model: {chat.Settings.model}{/if}
-          · {fmtDate(chat.UpdatedAt)}
-          {#if chat.ExitKind} · {chat.ExitKind}{/if}
-        </div>
-      </div>
+  <SessionMenu bind:this={sessionMenu} {list} {remove} />
+    {#each regularChats as chat, index (chat.ID)}
+      {#if !index || sessionGroup(chat) !== sessionGroup(regularChats[index - 1])}
+        <h2 class="session-group">{sessionGroup(chat)}</h2>
+      {/if}
+    <div class="card row session-row" role="group" on:contextmenu|preventDefault={() => sessionMenu.open(chat)}>
+      <SessionInfo {chat} activity={$list.activity[chat.ID]} agent={chat.AgentID ? agentName(chat) : ''} detached={detachedChats.has(chat.ID)} on:click={() => open(chat)} />
       <button class="btn" on:click={() => open(chat)} disabled={detachedChats.has(chat.ID)}>{detachedChats.has(chat.ID) ? 'Detached' : 'Open'}</button>
       <button class="btn" on:click={() => openConfig(chat)} title="Change CLI / model / tools">Edit</button>
-      <button class="btn danger" on:click={() => remove(chat)}>Delete</button>
+      <button class="btn" aria-haspopup="dialog" aria-label={'Actions for ' + (chat.Title || chat.ID)} title="Session actions" on:click={() => sessionMenu.open(chat)}>•••</button>
     </div>
   {/each}
 

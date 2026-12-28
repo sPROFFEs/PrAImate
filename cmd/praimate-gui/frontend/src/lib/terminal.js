@@ -87,7 +87,7 @@ export function findTerminalForChat(terms, chat) {
   if (expectedName) {
     const named = candidates.filter((t) => t.name === expectedName)
     if (named.length === 1) return named[0]
-    if (named.length > 1) return null
+    return null
   }
   return candidates.length === 1 ? candidates[0] : null
 }

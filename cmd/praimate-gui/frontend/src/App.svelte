@@ -8,7 +8,9 @@
   import { initTheme, themeMode, setThemeMode } from './lib/theme.js'
   import logo from './assets/monke-icon.png'
   import mascot from './assets/monke-mascot.png'
-  import Setup from './pages/Setup.svelte'
+  import { activityCounts, trackActivity, rememberView, restoreView } from './lib/workspaceActivity.js'
+  let sessionPanel
+  let tracking = false
   import SessionPanel from './lib/SessionPanel.svelte'
   import PrivacyNotice from './lib/PrivacyNotice.svelte'
   import DatabaseUnlock from './lib/DatabaseUnlock.svelte'
@@ -227,6 +229,11 @@
     // opens instantly instead of probing on first view. Only for the
     // main app window (skip in editor/setup modes).
     if (editorMode && !editorMode.active && !firstRun?.needed) {
+      if (!tracking) {
+        tracking = true
+        await restoreView(pages)
+        cleanup.push(rememberView(), trackActivity())
+      }
       prefetchCLIs()
       api.checkUpdate()
         .then((info) => {
@@ -241,6 +248,13 @@
   let zoomLevel = 1.0;
 
   function handleKeydown(e) {
+    if (sessionPanel && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k'
+        && !e.isComposing && !e.defaultPrevented && !e.target?.closest?.('.xterm, .cm-editor')
+        && !document.querySelector('[aria-modal="true"]')) {
+      e.preventDefault()
+      if (!e.repeat) sessionPanel.search()
+      return
+    }
     if (databaseLock?.unlocked && $assistantConfig?.voice?.enabled && matchesShortcut(e,$assistantConfig.voice.shortcut)) {
       if (!document.activeElement?.closest('[data-voice-composer]') && !document.querySelector('.picker-backdrop')) { e.preventDefault(); if (!e.repeat) { globalVoiceCode = e.code || e.key; startGlobalVoice() } }
       return
@@ -359,13 +373,17 @@
 {:else if !databaseLock}
   <div class="boot-screen">Preparing secure storage…</div>
 {:else if firstRun?.needed && firstRun?.beforeUnlock}
-  <Setup defaultRoot={firstRun.defaultRoot} on:done={setupDone} />
+  {#await import('./pages/Setup.svelte')}<div class="boot-screen">Preparing setup…</div>
+  {:then setup}<svelte:component this={setup.default} defaultRoot={firstRun.defaultRoot} on:done={setupDone} />
+  {:catch err}<div class="banner" role="alert">{String(err)}</div>{/await}
 {:else if !databaseLock.unlocked}
   <DatabaseUnlock info={databaseLock} on:unlocked={databaseUnlocked} />
 {:else if editorMode?.active}
   {#if specialComponent}<svelte:component this={specialComponent} folder={editorMode.folder} chatId={editorMode.chatId} />{:else if specialError}<div class="boot-screen"><div class="banner">{specialError}</div></div>{:else}<div class="boot-screen">Opening Studio…</div>{/if}
 {:else if editorMode && firstRun?.needed}
-  <Setup defaultRoot={firstRun.defaultRoot} on:done={setupDone} />
+  {#await import('./pages/Setup.svelte')}<div class="boot-screen">Preparing setup…</div>
+  {:then setup}<svelte:component this={setup.default} defaultRoot={firstRun.defaultRoot} on:done={setupDone} />
+  {:catch err}<div class="banner" role="alert">{String(err)}</div>{/await}
 {:else if editorMode && $agentStudio}
   {#key $agentStudio.id ?? 'new'}
     {#if specialComponent}<svelte:component this={specialComponent} />{:else if specialError}<div class="boot-screen"><div class="banner">{specialError}</div></div>{:else}<div class="boot-screen">Opening agent studio…</div>{/if}
@@ -403,12 +421,11 @@
         on:click={() => activePage.set(p.id)}>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d={p.icon} /></svg>
         {#if !collapsed}<span class="nav-label">{p.label}</span>{/if}
+        {#if $activityCounts[p.id]}<span class="nav-count" title={$activityCounts[p.id] + ' running'}>{$activityCounts[p.id]}</span>{/if}
       </button>
     {/each}
     <div style="flex:1"></div>
-    {#if !collapsed}
-      <div class="sessions-slot"><SessionPanel /></div>
-    {/if}
+    <div class="sessions-slot" hidden={collapsed}><SessionPanel bind:this={sessionPanel} {pages} /></div>
     <button class="mascot assistant-toggle" class:assistant-working={['loading','thinking','approval','executing'].includes(assistantPhase)} style="background-image:url({mascot})" aria-label="Open PrAImate assistant" title={assistantPhase && !['completed','cancelled','failed'].includes(assistantPhase) ? 'Assistant · '+assistantPhase : 'PrAImate Assistant'} on:click={toggleAssistant}></button>
     <div class="sidebar-footer">
       {#if health}
@@ -543,6 +560,9 @@
   .global-voice { position:fixed; z-index:850; right:22px; top:22px; display:flex; align-items:center; gap:12px; max-width:calc(100vw - 44px); padding:12px 16px; background:var(--bg-panel, #202329); color:var(--text); border:1px solid var(--border); border-radius:12px; box-shadow:var(--shadow-overlay); font-size:13px; }
   .assistant-working { filter:drop-shadow(0 0 6px var(--accent)); }
   .assistant-toggle { display:block; height:96px; pointer-events:auto; opacity:1; -webkit-mask-image:none; mask-image:none; cursor:pointer; background-color:transparent; background-position:center; border:none; padding:0; image-rendering:auto; filter:drop-shadow(0 2px 2px #0003); transition:transform .18s var(--ease),filter .18s var(--ease); }
+  .nav-count { margin-left:auto; background:var(--accent); color:var(--bg); padding:1px 6px; border-radius:12px; font-size:11px; }
+  .collapsed .nav-count { font-size:0; width:6px; height:6px; padding:0; position:absolute; right:3px; top:4px; }
+  .nav-item { position:relative; }
   .sidebar.collapsed .assistant-toggle { display:block; height:44px; margin:4px 0; }
   .assistant-toggle:hover { transform:translateY(-2px); filter:drop-shadow(0 4px 5px #0004); }
   .assistant-toggle.assistant-working { filter:drop-shadow(0 0 6px var(--accent)); }

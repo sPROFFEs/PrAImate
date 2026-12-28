@@ -1,15 +1,23 @@
 <script>
+  import { focusDialog } from '../lib/focusDialog.js'
+  import { toolLevelsForCli, normalizeToolsForCli } from '../lib/chatTools.js'
   import { onMount } from 'svelte'
   import { api } from '../lib/api.js'
   import SkillBindingsEditor from '../lib/SkillBindingsEditor.svelte'
   import SkillChoiceDraft from '../lib/SkillChoiceDraft.svelte'
-  import { activePage, openChatId, pageRevision, showToast, showConfirm } from '../lib/stores.js'
+  import { showToast, showConfirm } from '../lib/stores.js'
   import { localRoutingUnavailableMessage, supportsLocalRouting } from '../lib/localRouting.js'
 
-  let chats = []
+  import { sessionList, sessionDeleted } from '../lib/sessionList.js'
+  import SessionMenu from '../lib/SessionMenu.svelte'
+  import { sessionGroup } from '../lib/sessionList.js'
+  let sessionMenu
+  import SessionInfo from '../lib/SessionInfo.svelte'
+  import SessionControls from '../lib/SessionControls.svelte'
+  const list = sessionList('studio')
+
   let agents = []
   let clis = []
-  let loading = true
   let error = ''
   let form = null
   let localOpt = null
@@ -19,18 +27,6 @@
   let cfgSaving = false
   let mcpServers = []
 
-  function normalizeToolsForCli(cli, tools) {
-    if (cli === 'claude' || cli === 'openclaude') return tools || ''
-    if (cli === 'codex' || cli === 'gemini') return ['edits', 'full'].includes(tools) ? tools : ''
-    if (cli === 'opencode' || cli === 'praimate-code') return ['plan', 'full'].includes(tools) ? tools : ''
-    return ''
-  }
-
-  function toolLevelsForCli(c) {
-    if (c === 'claude' || c === 'openclaude') return [{id:'',label:'Safe',hint:''}, {id:'ask',label:'Ask',hint:''}, {id:'edits',label:'Edits',hint:''}, {id:'full',label:'Full',hint:''}]
-    if (c === 'opencode' || c === 'praimate-code') return [{id:'plan',label:'Plan',hint:''}, {id:'',label:'Build',hint:''}, {id:'full',label:'Full',hint:''}]
-    return [{id:'',label:'Safe',hint:''}, {id:'ask',label:'Ask',hint:''}, {id:'edits',label:'Edits',hint:''}, {id:'full',label:'Full',hint:''}]
-  }
 
   function openConfig(chat) {
     error = ''
@@ -53,12 +49,16 @@
     if (!cfg) return
     if (cfg.localEndpoint && !supportsLocalRouting(cfg.cli)) { cfg.localEndpoint = ''; cfg.localModel = '' }
     cfg.modelLoading = true
-    cfg.suggestions = (await api.listCLIModels(cfg.cli).catch(() => [])) || []
+    cfg.tools = normalizeToolsForCli(cfg.cli, cfg.tools)
+    const request = cfg, cli = cfg.cli
+    const models = (await api.listCLIModels(cli).catch(() => [])) || []
+    if (cfg !== request || cfg.cli !== cli) return
+    cfg.suggestions = models
     cfg.modelLoading = false
   }
 
   async function saveConfig() {
-    if (!cfg) return
+    if (!cfg || cfgSaving) return
     cfgSaving = true; error = ''
     try {
       if (!cfg.workspacePath?.trim()) throw new Error('Choose an existing document folder.')
@@ -82,7 +82,7 @@
     launch()
   }
 
-  $: sessions = chats.filter((chat) => chat.Settings?.surface === 'studio')
+  $: sessions = $list.rows.filter((chat) => chat.Settings?.surface === 'studio')
   $: editorAgents = agents.filter((agent) => !agent.surfaces?.length || agent.surfaces.includes('editor'))
   $: selectedAgent = form?.agentID ? agents.find((agent) => agent.id === form.agentID) : null
   $: compatibleCLIs = !form
@@ -97,26 +97,18 @@
     return agents.find((agent) => agent.id === chat.AgentID)?.name || chat.AgentID
   }
 
-  function fmtDate(value) {
-    try { return new Date(value).toLocaleString() } catch { return value }
-  }
-
   async function load() {
-    loading = true
     try {
-      const [loadedChats, loadedAgents, loadedClis] = await Promise.all([
-        api.listChats(),
+      const [, loadedAgents, loadedClis] = await Promise.all([
+        list.load(),
         api.listAgents().catch(() => []),
         api.listCLIs().catch(() => [])
       ])
-      chats = loadedChats || []
       agents = loadedAgents || []
       clis = loadedClis || []
       error = ''
     } catch (e) {
       error = String(e)
-    } finally {
-      loading = false
     }
   }
 
@@ -168,9 +160,10 @@
     if (!form) return
     if (form.useLocal && !supportsLocalRouting(form.cli)) form.useLocal = false
     form = { ...form, suggestions: [], modelLoading: true, preflight: null, preflightChecked: false }
+    const request = form
     const cli = form.cli
     const suggestions = cli ? await api.listCLIModels(cli).catch(() => []) : []
-    if (form?.cli === cli) form = { ...form, suggestions: suggestions || [], modelLoading: false }
+    if (form === request && form?.cli === cli) form = { ...form, suggestions: suggestions || [], modelLoading: false }
   }
 
   async function pickFolder() {
@@ -234,17 +227,19 @@
     }
   }
 
+  let opening = false
   async function reopen(chat) {
+    if (opening) return
+    opening = true
     error = ''
     try {
-      openChatId.set(chat.ID)
       showToast({ title: 'Opening Document Session', message: chat.Title, tone: 'busy', duration: 0, dismissible: false })
       await api.openEditorWindow(chat.WorkspacePath, chat.AgentID || '', chat.CLIAgent || '', chat.Settings?.model || '', chat.ID, '', '', '')
       showToast({ title: 'Session Reopened', message: chat.Title, tone: 'ok' })
     } catch (e) {
       error = String(e)
       showToast({ title: 'Failed to open', message: String(e), tone: 'err', page: 'documents', duration: 0 })
-    }
+    } finally { opening = false }
   }
 
   async function remove(chat) {
@@ -254,43 +249,38 @@
     })
     if (!ok) return
     try {
+      await api.cancelChatTurn(chat.ID)
       await api.deleteChat(chat.ID)
-      await load()
+      sessionDeleted(chat.ID)
     } catch (e) {
       error = String(e)
     }
   }
 
-  onMount(load)
+  onMount(() => { load(); return list.watch(id => { if (cfg?.chat.ID === id) cfg = null }) })
 </script>
 
 <div class="row" style="margin-bottom:4px; align-items:center">
   <h1 class="grow" style="margin:0">Document Sessions</h1>
-  <button class="btn" on:click={load} disabled={loading}>{loading ? 'Refreshing…' : 'Refresh'}</button>
   <button class="btn primary" on:click={openNew}>+ New Document Session</button>
 </div>
 <p class="subtitle">Live markdown co-editing and document-focused agent sessions. Reopen an existing workspace or start a new co-editing session.</p>
 
 {#if error}<div class="banner">{error}</div>{/if}
-{#if loading && !chats.length}<div class="empty">Loading document sessions…</div>{/if}
-{#if !loading && sessions.length === 0}<div class="empty">No document sessions yet. Press “+ New Document Session” to open one.</div>{/if}
+<SessionControls {list} label="Search document sessions" />
+{#if !$list.loading && !$list.query && !$list.status && !$list.error && sessions.length === 0}<div class="empty">No document sessions yet. Press “+ New Document Session” to open one.</div>{/if}
 
-{#each sessions as chat}
-  <div class="card row" style="margin-bottom: 8px;">
-    <div class="grow">
-      <div class="row" style="gap:8px; align-items:center">
-        <strong>{chat.Title || 'Untitled session'}</strong>
-        <span class="badge">{chat.CLIAgent}</span>
-        {#if chat.AgentID}<span class="badge">{agentName(chat)}</span>{/if}
-      </div>
-      <div class="card-sub" style="margin-top:4px">
-        {chat.WorkspacePath || 'No workspace'} · {fmtDate(chat.UpdatedAt || chat.CreatedAt)}
-      </div>
-    </div>
+<SessionMenu bind:this={sessionMenu} {list} {remove} />
+    {#each sessions as chat, index (chat.ID)}
+      {#if !index || sessionGroup(chat) !== sessionGroup(sessions[index - 1])}
+        <h2 class="session-group">{sessionGroup(chat)}</h2>
+      {/if}
+  <div class="card row session-row" role="group" on:contextmenu|preventDefault={() => !opening && sessionMenu.open(chat)} style="margin-bottom: 8px;">
+    <SessionInfo {chat} activity={$list.activity[chat.ID]} agent={chat.AgentID ? agentName(chat) : ''} disabled={opening} on:click={() => reopen(chat)} />
     <div class="row" style="gap:6px">
-      <button class="btn primary" on:click={() => reopen(chat)}>Open Editor</button>
+      <button class="btn primary" disabled={opening} on:click={() => reopen(chat)}>Open Editor</button>
       <button class="btn" on:click={() => openConfig(chat)}>Edit</button>
-      <button class="btn danger" on:click={() => remove(chat)}>Delete</button>
+      <button class="btn" disabled={opening} aria-haspopup="dialog" aria-label={'Actions for ' + (chat.Title || chat.ID)} title="Session actions" on:click={() => sessionMenu.open(chat)}>•••</button>
     </div>
   </div>
 {/each}
@@ -300,7 +290,7 @@
   <!-- svelte-ignore a11y-click-events-have-key-events -->
   <!-- svelte-ignore a11y-no-static-element-interactions -->
   <div class="modal-backdrop" on:click|self={() => !form.busy && (form = null)}>
-    <div class="modal-content studio-modal" role="dialog" aria-modal="true" aria-labelledby="new-doc-title">
+    <div class="modal-content studio-modal" role="dialog" aria-modal="true" aria-labelledby="new-doc-title" use:focusDialog={{onClose: () => !form.busy && (form = null)}}>
       <h2 id="new-doc-title">New Document Session</h2>
       <p class="subtitle">Choose the workspace, optional persona, and CLI used by the document assistant.</p>
 
@@ -415,11 +405,11 @@
 {#if cfg}
   <!-- svelte-ignore a11y-no-static-element-interactions -->
   <!-- svelte-ignore a11y-click-events-have-key-events -->
-  <div class="modal-backdrop" on:click|self={() => (cfg = null)}>
-    <div class="modal-content" role="dialog" aria-modal="true" style="max-width:640px; max-height:90vh; overflow-y:auto">
+  <div class="modal-backdrop" on:click|self={() => !cfgSaving && (cfg = null)}>
+    <div class="modal-content" role="dialog" aria-modal="true" aria-label="Session settings" use:focusDialog={{onClose: () => !cfgSaving && (cfg = null)}} style="max-width:640px; max-height:90vh; overflow-y:auto">
       <div class="row" style="align-items:center; justify-content:space-between; margin-bottom:12px">
         <h2 style="margin:0">Session Settings — {cfg.name || cfg.chat.Title || cfg.chat.WorkspacePath}</h2>
-        <button class="btn sm" on:click={() => (cfg = null)}>✕</button>
+        <button class="btn sm" on:click={() => !cfgSaving && (cfg = null)}>✕</button>
       </div>
       <div class="card-sub" style="margin-bottom:12px">Switching the CLI starts a fresh session on the next message; the history stays.</div>
 
@@ -500,7 +490,7 @@
       {/if}
 
       <div class="row actions">
-        <button class="btn" on:click={() => (cfg = null)}>Cancel</button>
+        <button class="btn" on:click={() => !cfgSaving && (cfg = null)}>Cancel</button>
         <button class="btn primary" on:click={saveConfig} disabled={cfgSaving}>Save changes</button>
       </div>
     </div>

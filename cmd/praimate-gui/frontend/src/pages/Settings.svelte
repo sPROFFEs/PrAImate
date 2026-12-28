@@ -395,19 +395,22 @@
     }
   }
 
+  let settingsDisposed = false
   onMount(async () => {
     await load()
+    if (settingsDisposed) return
     await loadBuildInfo()
+    if (settingsDisposed) return
     if (typeof window !== 'undefined' && window.runtime?.EventsOn) {
-      window.runtime.EventsOn('praimate:install', (ev) => {
+      buildUnsub = window.runtime.EventsOn('praimate:install', (ev) => {
         if (ev && typeof ev.cli === 'string' && ev.cli.startsWith('build:')) {
           buildLog = [...buildLog.slice(-400), ev.line]
         }
       })
-      buildUnsub = () => window.runtime.EventsOff('praimate:install')
+      buildUnsub ||= () => {}
     }
   })
-  onDestroy(() => buildUnsub())
+  onDestroy(() => { settingsDisposed = true; buildUnsub() })
 </script>
 
 <svelte:window on:keydown={onWindowKey} />

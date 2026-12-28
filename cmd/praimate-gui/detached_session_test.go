@@ -113,6 +113,42 @@ func TestDetachedStudioConfigUsesScopedMainCore(t *testing.T) {
 	defer d.close()
 
 	child := &App{detachedClient: newDetachedClient(mode)}
+	if _, err := child.SessionByID("other"); err == nil {
+		t.Fatal("Studio could look up another window's session")
+	}
+	if current, err := child.SessionByID(chat.ID); err != nil || current.ID != chat.ID {
+		t.Fatalf("scoped session lookup: %v, %v", current, err)
+	}
+	if _, err := child.ChatMessagePage("other", 0, 0); err == nil {
+		t.Fatal("unscoped message access")
+	}
+	if _, err := c.AddMessage(ctx, chat.ID, "assistant", "hello", nil); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := child.ChatMessagePage(chat.ID, 0, 0); err != nil || len(rows) != 1 || rows[0].Content != "hello" {
+		t.Fatalf("detached history: %v %v", rows, err)
+	}
+	if err := parent.SaveWorkspaceView("chats", chat.ID); err != nil {
+		t.Fatal(err)
+	}
+	if view, err := parent.WorkspaceView(); err != nil || view.Chat != chat.ID {
+		t.Fatalf("restore: %v %v", view, err)
+	}
+	if _, err := parent.OrganizeSession(chat.ID, "archive"); err != nil {
+		t.Fatal(err)
+	}
+	if view, err := parent.WorkspaceView(); err != nil || view.Chat != "" {
+		t.Fatalf("archived chat reopened: %v %v", view, err)
+	}
+	if _, err := parent.OrganizeSession(chat.ID, "restore"); err != nil {
+		t.Fatal(err)
+	}
+	parent.approval = &approvalBroker{scopes: map[string]string{"request": chat.ID}}
+	page, err := parent.ListSessionPage("sessions", "", 0, "pending")
+	if err != nil || len(page.Rows) != 1 || page.Activity[chat.ID] != "pending" {
+		t.Fatalf("missing pending session: %v, %v", page, err)
+	}
+	parent.approval = nil
 	models, err := child.StudioListCLIModels("claude")
 	if err != nil || len(models) == 0 {
 		t.Fatalf("Studio model options were not brokered: %v, %v", models, err)

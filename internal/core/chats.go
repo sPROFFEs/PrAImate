@@ -95,7 +95,10 @@ type ChatSettings struct {
 	// Surface records which GUI surface owns the chat ("studio" for
 	// document-studio chats). The Chats page uses it to list studio
 	// sessions separately and offer "reopen studio".
-	Surface string `json:"surface,omitempty"`
+	Surface       string `json:"surface,omitempty"`
+	Pinned        bool   `json:"pinned,omitempty"`
+	Archived      bool   `json:"archived,omitempty"`
+	FreshTerminal bool   `json:"fresh_terminal,omitempty"`
 
 	// PinnedFiles lists workspace-relative file paths whose contents are
 	// refreshed in the request context on every model call in this chat.
@@ -276,13 +279,25 @@ func (c *Core) LatestNativeChat(ctx context.Context, workspace string) (*Chat, e
 }
 
 func (c *Core) listChats(ctx context.Context, q string, args []any, limit int) ([]Chat, error) {
+	return c.chatPage(ctx, q, args, limit, 0, false)
+}
+
+func (c *Core) chatPage(ctx context.Context, q string, args []any, limit, offset int, pinsFirst bool) ([]Chat, error) {
 	if c.store == nil {
 		return nil, errors.New("ListChats: no store configured")
 	}
-	q += ` ORDER BY updated_at DESC, id DESC`
+	if pinsFirst {
+		q += ` ORDER BY COALESCE(json_extract(settings_json,'$.pinned'),0) DESC, updated_at DESC, id DESC`
+	} else {
+		q += ` ORDER BY updated_at DESC, id DESC`
+	}
 	if limit > 0 {
 		q += ` LIMIT ?`
 		args = append(args, limit)
+		if offset > 0 {
+			q += " OFFSET ?"
+			args = append(args, offset)
+		}
 	}
 	rows, err := c.store.DB().QueryContext(ctx, q, args...)
 	if err != nil {
@@ -600,4 +615,158 @@ func (c *Core) UpdateChatWorkspace(ctx context.Context, chatID, newWorkspacePath
 		"UPDATE chats SET session_id = CASE WHEN COALESCE(workspace_path, '') <> ? THEN NULL ELSE session_id END, workspace_path = ?, updated_at = ? WHERE id = ?",
 		clean, clean, time.Now().UTC().Format(time.RFC3339Nano), chatID)
 	return err
+}
+
+// SessionPage filters before pagination so e.g. worker histories cannot crowd
+// older conversations out of the Code or Documents views.
+func (c *Core) SessionPage(ctx context.Context, surface, query string, offset int, status string, activity map[string]string) ([]Chat, error) {
+	if offset < 0 {
+		return nil, errors.New("invalid session offset")
+	}
+	const kind = "COALESCE(json_extract(settings_json, '$.surface'), '')"
+	q := "SELECT " + chatColumns + " FROM chats WHERE " + kind
+	switch surface {
+	case "chat":
+		q += " NOT IN ('studio','code','agent-helper','workflow','workers')"
+	case "sessions":
+		q += " NOT IN ('workflow','workers')"
+	case "code", "studio":
+		q += " = '" + surface + "'"
+	default:
+		return nil, errors.New("invalid session surface")
+	}
+	var args []any
+	switch status {
+	case "archived":
+		q += " AND json_extract(settings_json,'$.archived') = 1"
+		status = ""
+	case "pinned":
+		q += " AND json_extract(settings_json,'$.pinned') = 1 AND NOT COALESCE(json_extract(settings_json,'$.archived'),0)"
+		status = ""
+	default:
+		q += " AND NOT COALESCE(json_extract(settings_json,'$.archived'),0)"
+	}
+	if query = strings.TrimSpace(query); query != "" {
+		q += ` AND (instr(lower(title),lower(?)) OR instr(lower(cli_agent),lower(?)) OR
+			instr(lower(workspace_path),lower(?)) OR instr(lower(agent_id),lower(?)) OR
+			instr(lower(json_extract(settings_json,'$.model')),lower(?)) OR
+			instr(lower(json_extract(settings_json,'$.local.model')),lower(?))`
+		args = []any{query, query, query, query, query, query}
+		if surface == "chat" || surface == "sessions" {
+			q += " OR EXISTS (SELECT 1 FROM messages WHERE chat_id=chats.id AND instr(lower(content),lower(?)))"
+			args = append(args, query)
+		}
+		q += ")"
+	}
+	// Apply the runtime status snapshot before LIMIT, including older live sessions.
+	switch status {
+	case "":
+	case "live", "idle", "pending":
+		ids := make([]string, 0, len(activity))
+		for id, state := range activity {
+			if status != "pending" || state == "pending" {
+				ids = append(ids, id)
+			}
+		}
+		data, err := json.Marshal(ids)
+		if err != nil {
+			return nil, err
+		}
+		q += " AND id "
+		if status == "idle" {
+			q += "NOT "
+		}
+		q += "IN (SELECT value FROM json_each(?))"
+		args = append(args, string(data))
+	default:
+		return nil, errors.New("invalid session status")
+	}
+	// The extra row indicates another page without a second COUNT query.
+	return c.chatPage(ctx, q, args, 51, offset, true)
+}
+
+// TouchCodeSession records interaction without storing terminal input.
+func (c *Core) TouchCodeSession(ctx context.Context, id string, at time.Time) error {
+	if c.store == nil {
+		return errors.New("no store configured")
+	}
+	ts := at.UTC().Format(time.RFC3339Nano)
+	_, err := c.store.DB().ExecContext(ctx, `UPDATE chats SET updated_at=? WHERE id=? AND updated_at < ? AND json_extract(settings_json,'$.surface')='code'`, ts, id, ts)
+	return err
+}
+
+// MessagePage uses immutable message IDs instead of offsets. Read one extra
+// row to detect a gap without counting or transferring the entire thread.
+func (c *Core) MessagePage(ctx context.Context, id string, before, after int64) ([]Message, error) {
+	if c.store == nil || id == "" || before < 0 || after < 0 || (before != 0 && after != 0) {
+		return nil, errors.New("invalid message cursor")
+	}
+	q := "SELECT id, chat_id, ts, role, content, tokens, meta_json FROM messages WHERE chat_id=? AND id>?"
+	args := []any{id, after}
+	if before > 0 {
+		q += " AND id<?"
+		args = append(args, before)
+	}
+	rows, err := c.store.DB().QueryContext(ctx, q+" ORDER BY id DESC LIMIT 61", args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Message, 0, 61)
+	for rows.Next() {
+		m, err := scanMessage(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *m)
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out, rows.Err()
+}
+
+// These flags do not change recency or the CLI's execution settings.
+func (c *Core) SetSessionFlag(ctx context.Context, id, flag string, value bool) error {
+	if c.store == nil || (flag != "pinned" && flag != "archived" && flag != "fresh_terminal") {
+		return errors.New("invalid session flag")
+	}
+	result, err := c.store.DB().ExecContext(ctx, `UPDATE chats SET settings_json=json_set(settings_json,?,json(?)) WHERE id=?`, "$."+flag, fmt.Sprint(value), id)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+// DuplicateSession starts with an independent identity. Copy the visible
+// transcript, never a native resume token, pending turn or billable usage.
+func (c *Core) DuplicateSession(ctx context.Context, id string) (string, error) {
+	source, err := c.GetChat(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	settings := source.Settings
+	switch settings.Surface {
+	case "", "chat", "studio", "code":
+	default:
+		return "", errors.New("only chats, Code and Documents can be duplicated")
+	}
+	settings.Pinned, settings.Archived, settings.SkillRuntime = false, false, nil
+	settings.FreshTerminal = settings.Surface == "code" && source.CLIAgent != "praimate-cli"
+	copyChat, err := c.CreateChat(ctx, CreateChatRequest{Title: "Copy of " + source.Title, AgentID: source.AgentID, CLIAgent: source.CLIAgent, WorkspacePath: source.WorkspacePath, Settings: settings})
+	if err != nil {
+		return "", err
+	}
+	_, err = c.store.DB().ExecContext(ctx, `INSERT INTO messages (chat_id,ts,role,content,meta_json)
+		SELECT ?,ts,role,content,meta_json FROM messages
+		WHERE chat_id=? AND role IN ('user','assistant','command') ORDER BY id`, copyChat.ID, id)
+	if err != nil {
+		return "", errors.Join(err, c.DeleteChat(context.WithoutCancel(ctx), copyChat.ID))
+	}
+	return copyChat.ID, nil
 }

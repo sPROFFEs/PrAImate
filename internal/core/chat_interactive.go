@@ -74,7 +74,13 @@ func (c *Core) UpdateChatSettings(ctx context.Context, chatID string, fn func(*C
 		return fmt.Errorf("UpdateChatSettings: marshal: %w", err)
 	}
 	_, err = c.store.DB().ExecContext(ctx,
-		`UPDATE chats SET settings_json = ?, updated_at = ? WHERE id = ?`,
+		// A runtime write (e.g. skill delivery) may overlap an organization
+		// change from another window. Keep the current DB flags at write time.
+		`UPDATE chats SET settings_json = json_patch(?, json_object(
+			'pinned', settings_json -> '$.pinned',
+			'archived', settings_json -> '$.archived',
+			'fresh_terminal', settings_json -> '$.fresh_terminal'
+		)), updated_at = ? WHERE id = ?`,
 		string(raw), time.Now().UTC().Format(time.RFC3339Nano), chatID)
 	return err
 }

@@ -1,4 +1,6 @@
 <script>
+  import { transcript } from '../lib/transcript.js'
+  import HistoryControls from '../lib/HistoryControls.svelte'
   import { onMount, onDestroy, tick } from 'svelte'
   import { Terminal } from '@xterm/xterm'
   import { FitAddon } from '@xterm/addon-fit'
@@ -38,6 +40,7 @@
 
   // Chat state. The main process executes and persists every operation; this
   // window owns only presentation state.
+  const timeline = transcript(api)
   let messages = []
   let draft = ''
   let sending = false
@@ -70,7 +73,7 @@
 
   async function loadMessages() {
     try {
-      messages = (await api.chatMessages(mode.sessionId)) || []
+      messages = (await timeline.load(mode.sessionId)) || messages
       if (!error) error = messages.at(-1)?.Meta?.error || ''
       await scrollToBottom()
     } catch (e) {
@@ -255,10 +258,14 @@
 
   onMount(async () => {
     if (window.runtime?.EventsOn) {
-      window.runtime.EventsOn('praimate:detached-connected', markConnected)
-      window.runtime.EventsOn('praimate:detached-disconnected', markDisconnected)
-      window.runtime.EventsOn('praimate:detached-resync', () => { if (mode.kind === 'terminal') replayTerminal(); else { loadChatConfig(); loadMessages() } })
-      window.runtime.EventsOn('praimate:chat-finished', async (event) => {
+      const listen = (name, handler) => {
+        const unsubscribe = window.runtime.EventsOn(name, handler)
+        if (typeof unsubscribe === 'function') unsubs.push(unsubscribe)
+      }
+      listen('praimate:detached-connected', markConnected)
+      listen('praimate:detached-disconnected', markDisconnected)
+      listen('praimate:detached-resync', () => { if (mode.kind === 'terminal') replayTerminal(); else { loadChatConfig(); loadMessages() } })
+      listen('praimate:chat-finished', async (event) => {
         if (event?.chatId !== mode.sessionId) return
         sending = false
         stream = null
@@ -266,10 +273,6 @@
         error = event.error || ''
         await loadMessages()
       })
-      unsubs.push(() => window.runtime.EventsOff('praimate:detached-connected'))
-      unsubs.push(() => window.runtime.EventsOff('praimate:detached-disconnected'))
-      unsubs.push(() => window.runtime.EventsOff('praimate:detached-resync'))
-      unsubs.push(() => window.runtime.EventsOff('praimate:chat-finished'))
     }
     if (mode.kind === 'chat') {
       unsubs.push(onChatStream(handleStream), onApproval(handleApproval))
@@ -311,8 +314,9 @@
   {#if mode.kind === 'terminal'}
     <div class="terminal-host" bind:this={terminalHost}></div>
   {:else}
+    <HistoryControls history={timeline} chatID={mode.sessionId} thread={threadEl} bind:messages bind:error disabled={sending} />
     <div class="thread" bind:this={threadEl}>
-      {#if messages.length === 0}<div class="empty">No messages yet.</div>{/if}
+      {#if messages.length === 0 && !$timeline.loading}<div class="empty">No messages yet.</div>{/if}
       {#each messages as message}
         <div class="msg {message.Role === 'user' ? 'user' : message.Role === 'command' ? 'command' : 'assistant'}" class:pending={message._pending}>
           <div class="who">{message.Role}{message.Meta?.interrupted ? ' · interrupted' : ''}</div>

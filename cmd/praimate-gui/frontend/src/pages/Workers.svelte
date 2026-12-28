@@ -37,24 +37,37 @@
   let showCreate = false
   let editingTitle = false
   let renameTitle = ''
-  let deletePending = false
+  let deletePending = null
+  let deleting = false
+  let filter = ''
+  $: filteredRuns = runs.filter(run => [run.title, run.task, run.status].some(value => value?.toLowerCase().includes(filter.trim().toLowerCase())))
   let disposed = false
   let submitting = false
   let snapshotStamp = ''
   let modelRequests = new Map()
-  const poller = createPoller(loadRuns, { delay: () => runs.some((run) => ['running', 'planning', 'merging'].includes(run.status)) ? 1000 : 10000 })
+  const poller = createPoller(loadRuns, { delay: () => runs.some((run) => ['running', 'planning', 'merging'].includes(run.status)) ? 4000 : 30000 })
   const refresh = () => poller.request()
 
   async function loadRuns() {
     try {
+      const selection = selected
       const nextRuns = (await api.workerRuns()) || []
-      if (disposed) return
+      if (disposed || selection !== selected) return
       runs = nextRuns
+      const previous = selected
       if ($openWorkerId && runs.some(run => run.id === $openWorkerId)) { selected = $openWorkerId; openWorkerId.set(null) }
       if (!runs.some((run) => run.id === selected)) selected = runs[0]?.id || ''
+      if (previous !== selected) {
+        snapshot = null
+        approvals = []
+        editingTitle = false
+        deletePending = null
+      }
       const id = selected
+      if (deletePending && runs.some(run => run.id === id && ['planning', 'running', 'merging'].includes(run.status))) deletePending = null
       const pending = id ? await api.workerRunApprovals(id) : []
-      if (!disposed && selected === id) approvals = pending || []
+      if (disposed || selected !== id) return
+      approvals = pending || []
       const summary = runs.find((run) => run.id === id)
       const stamp = `${id}:${summary?.updatedAt}:${summary?.status}`
       if (id && (!snapshot || summary?.status === 'running' || snapshotStamp !== stamp)) {
@@ -65,6 +78,7 @@
   }
 
   onMount(() => {
+    const initialRuns = refresh()
     ;(async () => {
       try { clis = (await api.listCLIs()) || [] }
       catch (e) { error = String(e) }
@@ -75,13 +89,24 @@
         // A fresh installation has no worker profile yet.
         if (!String(e).includes('not found')) error = String(e)
       }
-      await Promise.all(config.profiles.filter((p) => p.runtime === 'cli').map((p) => loadModels(p.cli)))
-      await refresh()
+      if (disposed) return
+      for (const p of config.profiles) if (p.runtime === 'cli') loadModels(p.cli)
+      await initialRuns
       loading = false
     })()
     const onVisible = () => { if (!document.hidden) refresh() }
     document.addEventListener('visibilitychange', onVisible)
-    return () => document.removeEventListener('visibilitychange', onVisible)
+    let scheduled
+    const off = window.runtime?.EventsOn?.('praimate:worker-update', () => {
+      if (!scheduled && !document.hidden) scheduled = setTimeout(() => { scheduled = null; onVisible() }, 550)
+    })
+    const reconnect = window.runtime?.EventsOn?.('praimate:remote-resync', onVisible)
+    return () => {
+      clearTimeout(scheduled)
+      off?.()
+      reconnect?.()
+      document.removeEventListener('visibilitychange', onVisible)
+    }
   })
   onDestroy(() => { disposed = true; poller.stop() })
 
@@ -107,6 +132,9 @@
     try {
       const id = executionMode === 'parallel' ? await api.planWorkerDAG(newTask, config, maxParallel) : await api.startWorkerRunWithConfig(newTask, config)
       selected = id
+      snapshot = null
+      approvals = []
+      filter = ''
       newTask = ''
       task = ''
       showCreate = false
@@ -116,6 +144,8 @@
 
   function selectRun(id) {
     selected = id
+    approvals = []
+    deletePending = null
     editingTitle = false
     error = ''
     snapshot = null
@@ -132,17 +162,20 @@
   }
 
   async function deleteRun() {
-    if (!selected) return
+    const id = deletePending?.id
+    if (deleting || !id || id !== selected || snapshot?.id !== id) return
+    deleting = true
     try {
-      await api.deleteWorkerRun(selected)
-      deletePending = false
+      await api.deleteWorkerRun(id)
+      if (selected !== id) return
+      deletePending = null
       selected = ''
       snapshot = null
       await refresh()
-    } catch (e) { error = String(e) }
+    } catch (e) { error = String(e) } finally { deleting = false }
   }
 
-  function shortTask(value) { return value.length > 42 ? value.slice(0, 42) + '…' : value }
+  function shortTask(value = '') { return value.length > 42 ? value.slice(0, 42) + '…' : value }
 </script>
 
 <section class="workers">
@@ -158,16 +191,18 @@
 
   <div class="chat-layout">
     <nav class="chat-list" aria-label="Saved worker chats">
-      {#if !runs.length}<p class="empty">No worker chats yet. Create one to get started.</p>{/if}
-      {#each runs as run}
+      {#if runs.length}<input type="search" aria-label="Filter worker chats" placeholder="Search workers…" bind:value={filter} />{/if}
+      {#if !runs.length}<p class="empty">{loading ? 'Loading workers…' : 'No worker chats yet. Create one to get started.'}</p>
+      {:else if !filteredRuns.length}<p class="empty">No matches</p>{/if}
+      {#each filteredRuns as run (run.id)}
         <button class:active={selected === run.id} on:click={() => selectRun(run.id)}>
-          <strong>{shortTask(run.title || run.task)}</strong>
+          <strong title={run.title || run.task}>{shortTask(run.title || run.task || run.id)}</strong>
           <small>{run.status} · {new Date(run.updatedAt || run.startedAt).toLocaleString()}</small>
         </button>
       {/each}
     </nav>
     <div class="chat-detail">
-      {#if snapshot}
+      {#if snapshot && snapshot.id === selected}
         <div class="chat-heading">
           {#if editingTitle}
             <input aria-label="Worker chat title" bind:value={renameTitle} maxlength="200" on:keydown={(event) => { if (event.key === 'Enter') renameRun(); if (event.key === 'Escape') editingTitle = false }} />
@@ -175,7 +210,7 @@
           {:else}
             <h2>{snapshot.title || snapshot.task}</h2>
             <button on:click={() => { renameTitle = snapshot.title || snapshot.task; editingTitle = true }}>Rename</button>
-            <button disabled={['running', 'planning', 'merging'].includes(snapshot.status)} on:click={() => deletePending = true}>Delete</button>
+            <button disabled={['running', 'planning', 'merging'].includes(snapshot.status)} on:click={() => deletePending = {id: snapshot.id, title: snapshot.title || snapshot.task || snapshot.id}}>Delete</button>
           {/if}
         </div>
         <p class="chat-meta">{snapshot.workspace} · Started {new Date(snapshot.startedAt).toLocaleString()}</p>
@@ -190,7 +225,7 @@
   {#if showCreate}
     <div class="dialog-backdrop">
       <div class="create-dialog" role="dialog" aria-modal="true" aria-label="New worker chat" use:focusDialog={{ onClose: () => { if (!submitting) showCreate = false } }}>
-        <header class="dialog-heading"><h2>New worker chat</h2><button aria-label="Close" on:click={() => showCreate = false}>×</button></header>
+        <header class="dialog-heading"><h2>New worker chat</h2><button aria-label="Close" disabled={submitting} on:click={() => showCreate = false}>×</button></header>
         <p>Choose a workspace and configure the three workers for this chat. These profiles remain attached to its saved history.</p>
         <label>Execution mode <select bind:value={executionMode}><option value="hierarchical">Hierarchical worker chat</option><option value="parallel">Parallel task graph · isolated Git worktrees</option></select></label>
         {#if executionMode === 'parallel'}<label>Concurrent tasks <input type="number" min="1" max="4" bind:value={maxParallel} /></label><p>The workspace must be a clean Git repository. A new repository with no commits receives an empty initial commit; no files are staged. The reasoner drafts a plan for review before execution; changes reach your branch only after you accept and merge them.</p>{/if}
@@ -203,23 +238,24 @@
       </label>
       <WorkerProfiles bind:config {clis} models={modelSuggestions} on:models={event => loadModels(event.detail)} />
         </div>
-        <div class="dialog-actions"><button on:click={() => showCreate = false}>Cancel</button><button class="primary" disabled={submitting || !newTask.trim()} on:click={start}>{submitting ? 'Creating…' : executionMode === 'parallel' ? 'Create plan' : 'Create chat'}</button></div>
+        <div class="dialog-actions"><button disabled={submitting} on:click={() => showCreate = false}>Cancel</button><button class="primary" disabled={submitting || !newTask.trim()} on:click={start}>{submitting ? 'Creating…' : executionMode === 'parallel' ? 'Create plan' : 'Create chat'}</button></div>
       </div>
     </div>
   {/if}
 
   {#if deletePending}
     <div class="dialog-backdrop">
-      <div class="delete-dialog" role="dialog" aria-modal="true" aria-label="Delete worker chat" use:focusDialog={{ onClose: () => deletePending = false }}>
-        <h2>Delete worker chat?</h2><p>This removes its saved task history, worker activity and temporary worktrees, including any unmerged or failed task changes.</p>
+      <div class="delete-dialog" role="dialog" aria-modal="true" aria-label="Delete worker chat" use:focusDialog={{ onClose: () => !deleting && (deletePending = null) }}>
+        <h2>Delete worker chat?</h2><p class="card-title">{deletePending.title}</p><p>This removes its saved task history, worker activity and temporary worktrees, including any unmerged or failed task changes.</p>
         {#if error}<p class="error" role="alert">{error}</p>{/if}
-        <div class="dialog-actions"><button on:click={() => deletePending = false}>Cancel</button><button on:click={deleteRun}>Delete chat</button></div>
+        <div class="dialog-actions"><button on:click={() => !deleting && (deletePending = null)}>Cancel</button><button disabled={deleting} on:click={deleteRun}>{deleting ? 'Deleting…' : 'Delete chat'}</button></div>
       </div>
     </div>
   {/if}
 </section>
 
 <style>
+  .chat-list input { width:100%; min-width:0; margin-bottom:6px }
   .workers { padding: 0; height: 100%; overflow: auto; background: var(--bg); color: var(--text); }
   .heading { display:flex; align-items:center; justify-content:space-between; gap:16px; }
   h1 { margin:0 0 4px; } p { margin: 4px 0 14px; }
@@ -232,7 +268,7 @@
   button.primary:hover:not(:disabled) { background:var(--accent); filter:brightness(.92); }
   .chat-layout { display:grid; grid-template-columns:240px minmax(0,1fr); gap:16px; margin-top:16px; min-height:400px; }
   .chat-list { display:flex; flex-direction:column; gap:6px; overflow:auto; max-height:calc(100vh - 155px); border-right:1px solid var(--border); padding-right:12px; }
-  .chat-list button { display:flex; flex-direction:column; align-items:flex-start; gap:2px; width:100%; text-align:left; overflow:hidden; }
+  .chat-list button { flex-shrink:0; display:flex; flex-direction:column; align-items:flex-start; gap:2px; width:100%; text-align:left; overflow:hidden; }
   .chat-list button strong, .chat-list button small { display:block; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .chat-list button.active { border-color:var(--accent); background:var(--accent-soft); }
   .chat-detail { min-width:0; }

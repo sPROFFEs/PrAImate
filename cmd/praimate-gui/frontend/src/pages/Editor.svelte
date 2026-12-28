@@ -1,4 +1,8 @@
 <script>
+  import { transcript } from '../lib/transcript.js'
+  import HistoryControls from '../lib/HistoryControls.svelte'
+  import { focusDialog } from '../lib/focusDialog.js'
+  import { toolLevelsForCli, normalizeToolsForCli } from '../lib/chatTools.js'
   import ModelRefresh from '../lib/ModelRefresh.svelte'
   // Document studio window (plan §14-P1) — rendered INSTEAD of the main
   // app when this process was spawned with `-editor <folder>`. Left:
@@ -49,17 +53,6 @@
   let localOpt = null
   let mcpServers = []
 
-  function toolLevelsForCli(c) {
-    if (c === 'claude' || c === 'openclaude') return [{id:'',label:'Safe',hint:''}, {id:'ask',label:'Ask',hint:''}, {id:'edits',label:'Edits',hint:''}, {id:'full',label:'Full',hint:''}]
-    if (c === 'codex' || c === 'gemini') return [{id:'',label:'Safe',hint:''}, {id:'edits',label:'Edits',hint:''}, {id:'full',label:'Full',hint:''}]
-    if (c === 'opencode' || c === 'praimate-code') return [{id:'',label:'Safe',hint:''}, {id:'plan',label:'Plan',hint:''}, {id:'full',label:'Full',hint:''}]
-    return [{id:'',label:'Safe',hint:''}, {id:'full',label:'Full',hint:''}]
-  }
-
-  function normalizeToolsForCli(c, tools) {
-    const valid = toolLevelsForCli(c).map(l => l.id)
-    return valid.includes(tools) ? tools : (valid[0] || '')
-  }
 
   async function openConfig() {
     // The editor shell is interactive before the session metadata request has
@@ -546,6 +539,7 @@
   // --- chat pane ---------------------------------------------------------
 
   let chat = null
+  const timeline = transcript(api)
   let messages = []
   let draft = ''
   let sending = false
@@ -558,12 +552,12 @@
   async function loadChat() {
     if (!chatId) return chat
     try {
-      const [nextMessages, chats] = await Promise.all([
-        api.chatMessages(chatId),
-        api.listChats(),
+      const [nextMessages, current] = await Promise.all([
+        timeline.load(chatId),
+        api.sessionByID(chatId),
       ])
       messages = nextMessages || []
-      chat = (chats || []).find((candidate) => candidate.ID === chatId) || chat
+      chat = current || chat
       await scrollToBottom()
     } catch (e) {
       error = String(e)
@@ -613,9 +607,9 @@
       } else {
         await api.sendChatStream(chatId, text + focused, [])
       }
-      messages = (await api.chatMessages(chatId)) || messages
+      messages = (await timeline.load(chatId)) || messages
       await onFsEvent({ path: '' })
-      const refreshed = ((await api.listChats().catch(() => [])) || []).find((item) => item.ID === chatId)
+      const refreshed = await api.sessionByID(chatId).catch(() => null)
       if (refreshed) {
         chat = refreshed
         showSkillDeliveryToast(refreshed.Settings?.skill_runtime, 'Studio')
@@ -945,6 +939,7 @@
       <button type="button" class="btn sm" title="Edit session CLI and model" on:click|stopPropagation={openConfig}>⚙</button>
       <button class="btn sm" title="Hide chat" on:click={() => (chatOpen = false)}>▸</button>
     </div>
+    <HistoryControls history={timeline} chatID={chatId} thread={threadEl} bind:messages bind:error disabled={sending} />
     <div class="thread" bind:this={threadEl} on:scroll={onThreadScroll}>
       {#each messages as m}
         <div class="msg {m.Role === 'user' ? 'user' : 'assistant'}" class:pending={m._pending}>
@@ -997,11 +992,11 @@
 {#if cfg}
   <!-- svelte-ignore a11y-click-events-have-key-events -->
   <!-- svelte-ignore a11y-no-static-element-interactions -->
-  <div class="modal-backdrop" style="z-index:10000" on:click|self={() => (cfg = null)}>
-    <div class="modal-content" role="dialog" aria-modal="true" style="max-width:640px; max-height:90vh; overflow-y:auto">
+  <div class="modal-backdrop" style="z-index:10000" on:click|self={() => !cfgSaving && (cfg = null)}>
+    <div class="modal-content" role="dialog" aria-modal="true" aria-label="Session settings" use:focusDialog={{onClose: () => !cfgSaving && (cfg = null)}} style="max-width:640px; max-height:90vh; overflow-y:auto">
       <div class="row" style="align-items:center; justify-content:space-between; margin-bottom:12px">
         <h2 style="margin:0">Session Settings — {cfg.name || chat?.Title}</h2>
-        <button class="btn sm" on:click={() => (cfg = null)}>✕</button>
+        <button class="btn sm" on:click={() => !cfgSaving && (cfg = null)}>✕</button>
       </div>
       <div class="card-sub" style="margin-bottom:12px">Switching the CLI starts a fresh session on the next message; the history stays.</div>
 
@@ -1099,7 +1094,7 @@
       {/if}
 
       <div class="row" style="margin-top:16px; justify-content:flex-end; gap:8px">
-        <button class="btn" on:click={() => (cfg = null)} disabled={cfgSaving}>Cancel</button>
+        <button class="btn" on:click={() => !cfgSaving && (cfg = null)} disabled={cfgSaving}>Cancel</button>
         <button class="btn primary" on:click={saveConfig} disabled={cfgSaving || sending}>{cfgSaving ? 'Saving…' : sending ? 'Wait for the current turn' : 'Save settings'}</button>
       </div>
     </div>

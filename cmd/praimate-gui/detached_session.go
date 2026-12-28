@@ -564,6 +564,9 @@ func (a *App) beforeClose(ctx context.Context) bool {
 }
 
 func (a *App) emitTerminalEvent(name string, payload any) {
+	if strings.HasPrefix(name, "term:exit:") {
+		a.sessionsChanged()
+	}
 	a.emitUIEvent(name, payload)
 	if a.detached == nil {
 		return
@@ -766,6 +769,15 @@ func (d *detachedCoordinator) call(w *detachedWindow, req detachedRPCRequest) (a
 		_, active := d.app.chatCancels[w.sessionID]
 		d.app.chatCancelMu.Unlock()
 		return active, nil
+	case "chat.page":
+		if w.kind != "chat" && w.kind != "studio" {
+			return nil, errors.New("operation is outside this window's scope")
+		}
+		var cursor struct{ Before, After int64 }
+		if err := decodeRPCBody(req.Body, &cursor); err != nil {
+			return nil, err
+		}
+		return d.app.ChatMessagePage(w.sessionID, cursor.Before, cursor.After)
 	case "chat.messages":
 		if w.kind != "chat" && w.kind != "studio" {
 			return nil, errors.New("operation is outside this window's scope")
@@ -789,6 +801,11 @@ func (d *detachedCoordinator) call(w *detachedWindow, req detachedRPCRequest) (a
 			return nil, err
 		}
 		return nil, d.app.SetChatTools(w.sessionID, tools)
+	case "studio.session":
+		if w.kind != "studio" {
+			return nil, errors.New("operation is outside this window's scope")
+		}
+		return d.app.SessionByID(w.sessionID)
 	case "chat.list":
 		if w.kind != "studio" {
 			return nil, errors.New("operation is outside this window's scope")
