@@ -1127,6 +1127,26 @@ test('Studio Markdown renders safe workspace links alongside web links', () => {
   assert.match(html,/<code>\[literal\]\(src\/main\.go\)<\/code>/);
 });
 
+test('Studio Markdown renders tables with alignment and safe inline content', () => {
+  const h = webviewHarness(), render = text => h.eval('markdown('+JSON.stringify(text)+')');
+  const html = render('Before\n| Name | Count | State |\n| :--- | ---: | :---: |\n| **a** | 1 | [file](src/a.go) |\n| x \\| y | <img src=x> |\n\nAfter');
+  assert.match(html,/^Before<br><div class="table-wrap"><table><thead><tr><th>Name<\/th><th style="text-align:right">Count<\/th><th style="text-align:center">State<\/th><\/tr><\/thead>/);
+  assert.match(html,/<td><strong>a<\/strong><\/td><td style="text-align:right">1<\/td>/);
+  assert.match(html,/data-workspace-target="src\/a\.go"/);
+  assert.match(html,/<td>x \| y<\/td><td style="text-align:right">&lt;img src=x&gt;<\/td><td style="text-align:center"><\/td><\/tr><\/tbody>/);
+  assert.match(html,/<\/table><\/div><br>After<br>$/);
+  assert.doesNotMatch(html,/<img/);
+  assert.match(render('A | B\n--- | ---\n1 | 2\n- item'),/<td>1<\/td><td>2<\/td><\/tr><\/tbody><\/table><\/div><ul><li>item/);
+});
+
+test('Studio Markdown keeps incomplete tables and plain pipes as text', () => {
+  const h = webviewHarness(), render = text => h.eval('markdown('+JSON.stringify(text)+')');
+  for (const text of ['| A | B |','| A | B |\n| --- |','| A | B |\n| --- | -x |','run a | b\nthen c','Title\n---']) {
+    assert.doesNotMatch(render(text),/<table/,text);
+  }
+  assert.match(render('| A | B |\n| --- | --- |'),/<th>B<\/th><\/tr><\/thead><tbody><\/tbody>/);
+});
+
 test('Studio opens the resolved chat document at the selected line and column', async () => {
   const file = '/workspace/src/main.go';
   const h = extensionHarness('linux',true,null,req => {
