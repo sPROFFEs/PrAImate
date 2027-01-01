@@ -35,28 +35,7 @@ func TestCodexInstalledTerminalUsageCompatibility(t *testing.T) {
 	} else {
 		t.Logf("%s", strings.TrimSpace(string(output)))
 	}
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "POST" || r.URL.Path != "/v1/responses" {
-			http.NotFound(w, r)
-			return
-		}
-		// Discard the request; neither prompts nor credentials enter fixtures.
-		_, _ = io.Copy(io.Discard, http.MaxBytesReader(w, r.Body, 2<<20))
-		message := map[string]any{"id": "msg-usage", "type": "message", "role": "assistant", "status": "completed", "content": []any{map[string]any{"type": "output_text", "text": "ok", "annotations": []any{}}}}
-		response := map[string]any{"id": "resp-usage", "object": "response", "model": "praimate-usage-fixture", "status": "completed", "output": []any{message}, "usage": map[string]any{"input_tokens": 120, "output_tokens": 40, "total_tokens": 160, "input_tokens_details": map[string]any{"cached_tokens": 50}, "output_tokens_details": map[string]any{"reasoning_tokens": 10}}}
-		events := []map[string]any{
-			{"type": "response.created", "response": map[string]any{"id": "resp-usage", "object": "response", "status": "in_progress", "output": []any{}}},
-			{"type": "response.output_item.added", "output_index": 0, "item": map[string]any{"id": "msg-usage", "type": "message", "role": "assistant", "status": "in_progress", "content": []any{}}},
-			{"type": "response.output_text.delta", "item_id": "msg-usage", "output_index": 0, "content_index": 0, "delta": "ok"},
-			{"type": "response.output_item.done", "output_index": 0, "item": message},
-			{"type": "response.completed", "response": response},
-		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		for _, event := range events {
-			body, _ := json.Marshal(event)
-			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event["type"], body)
-		}
-	}))
+	backend := codexUsageBackend()
 	defer backend.Close()
 	c := nativeTestCore(t)
 	u, err := c.BeginTerminalUsage(ctx, "codex", "", nil)
@@ -94,4 +73,30 @@ func TestCodexInstalledTerminalUsageCompatibility(t *testing.T) {
 	if len(dashboard.CLIs) != 1 || dashboard.CLIs[0].Name != "codex" || len(dashboard.Models) != 1 || dashboard.Models[0].Name != "praimate-usage-fixture" {
 		t.Fatalf("Codex/model attribution missing: CLIs=%+v models=%+v", dashboard.CLIs, dashboard.Models)
 	}
+}
+
+// codexUsageBackend answers every model request with the same fixed usage.
+func codexUsageBackend() *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" || r.URL.Path != "/v1/responses" {
+			http.NotFound(w, r)
+			return
+		}
+		// Discard the request; neither prompts nor credentials enter fixtures.
+		_, _ = io.Copy(io.Discard, http.MaxBytesReader(w, r.Body, 2<<20))
+		message := map[string]any{"id": "msg-usage", "type": "message", "role": "assistant", "status": "completed", "content": []any{map[string]any{"type": "output_text", "text": "ok", "annotations": []any{}}}}
+		response := map[string]any{"id": "resp-usage", "object": "response", "model": "praimate-usage-fixture", "status": "completed", "output": []any{message}, "usage": map[string]any{"input_tokens": 120, "output_tokens": 40, "total_tokens": 160, "input_tokens_details": map[string]any{"cached_tokens": 50}, "output_tokens_details": map[string]any{"reasoning_tokens": 10}}}
+		events := []map[string]any{
+			{"type": "response.created", "response": map[string]any{"id": "resp-usage", "object": "response", "status": "in_progress", "output": []any{}}},
+			{"type": "response.output_item.added", "output_index": 0, "item": map[string]any{"id": "msg-usage", "type": "message", "role": "assistant", "status": "in_progress", "content": []any{}}},
+			{"type": "response.output_text.delta", "item_id": "msg-usage", "output_index": 0, "content_index": 0, "delta": "ok"},
+			{"type": "response.output_item.done", "output_index": 0, "item": message},
+			{"type": "response.completed", "response": response},
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, event := range events {
+			body, _ := json.Marshal(event)
+			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event["type"], body)
+		}
+	}))
 }

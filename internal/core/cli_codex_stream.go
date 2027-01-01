@@ -59,14 +59,17 @@ func (a *execAdapter) SingleShotStream(ctx context.Context, opts SingleShotOpts,
 	args, replyFile := a.build(buildIn{Message: msg, Model: opts.Model, ReasoningEffort: opts.ReasoningEffort, Tools: opts.Tools, TmpDir: tmpDir})
 	// Insert --json right after the "exec" subcommand; the stdin "-"
 	// sentinel must stay last, so we can't just append.
-	args = append([]string{args[0], "--json"}, args[1:]...)
+	usage := beginCodexUsage(opts.Model, opts.Env, emit, false)
+	defer usage.Close()
+	head := append([]string{args[0], "--json"}, usage.args()...)
+	args = append(head, args[1:]...)
 
 	cmd := exec.CommandContext(ctx, path, args...)
 	hideConsole(cmd)
 	if opts.Cwd != "" {
 		cmd.Dir = opts.Cwd
 	}
-	cmd.Env = mergeEnv(cmd.Environ(), opts.Env)
+	cmd.Env = mergeEnv(mergeEnv(cmd.Environ(), opts.Env), usage.env())
 	cmd.Stdin = strings.NewReader(msg)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -81,9 +84,10 @@ func (a *execAdapter) SingleShotStream(ctx context.Context, opts SingleShotOpts,
 		emit(StreamEvent{Type: "status", Detail: "Codex process started; waiting for a session."})
 	}
 
-	streamed := parseCodexStream(stdout, emit)
+	streamed := parseCodexStream(stdout, usage.handler())
 
 	waitErr := cmd.Wait()
+	usage.flush()
 	exitCode := 0
 	if waitErr != nil {
 		var ee *exec.ExitError
@@ -148,6 +152,9 @@ func (a *execAdapter) codexResumeStream(ctx context.Context, sessionID string, o
 		args = append(args, "-c", "model_reasoning_effort="+strconv.Quote(opts.ReasoningEffort))
 	}
 	args = append(args, codexPermissionArgs(opts.Tools, true)...)
+	usage := beginCodexUsage(opts.Model, opts.Env, emit, true)
+	defer usage.Close()
+	args = append(args, usage.args()...)
 	args = append(args, sessionID, "-")
 
 	cmd := exec.CommandContext(ctx, path, args...)
@@ -155,7 +162,7 @@ func (a *execAdapter) codexResumeStream(ctx context.Context, sessionID string, o
 	if opts.Cwd != "" {
 		cmd.Dir = opts.Cwd
 	}
-	cmd.Env = mergeEnv(cmd.Environ(), opts.Env)
+	cmd.Env = mergeEnv(mergeEnv(cmd.Environ(), opts.Env), usage.env())
 	cmd.Stdin = strings.NewReader(opts.Message)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -170,8 +177,9 @@ func (a *execAdapter) codexResumeStream(ctx context.Context, sessionID string, o
 		emit(StreamEvent{Type: "status", Detail: "Codex process started; resuming the session."})
 	}
 
-	streamed := parseCodexStream(stdout, emit)
+	streamed := parseCodexStream(stdout, usage.handler())
 	waitErr := cmd.Wait()
+	usage.flush()
 	exitCode := 0
 	if waitErr != nil {
 		var ee *exec.ExitError
