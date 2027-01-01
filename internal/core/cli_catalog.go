@@ -104,13 +104,23 @@ var modelHints = map[string]string{
 	"praimate-cli":  "model name or provider/model (e.g. qwen2.5-coder:7b, llama3.2, gpt-4o)",
 }
 
+// claudeModelSuggestions is shared by the Claude-compatible CLIs, which have
+// no list command. Aliases follow the latest release; full ids pin a version.
+var claudeModelSuggestions = []string{
+	"sonnet", "opus", "haiku",
+	"claude-fable-5-2", "claude-fable-5-1", "claude-fable-5",
+	"claude-opus-5-6", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8",
+	"claude-sonnet-5-6", "claude-sonnet-5-5", "claude-sonnet-5", "claude-sonnet-4-6",
+	"claude-haiku-5-5", "claude-haiku-4-5",
+}
+
 // staticModelSuggestions are fallback datalist entries for CLIs without
 // a list command. They are SUGGESTIONS — the input stays free text, so
 // new models work without a PrAImate release.
 var staticModelSuggestions = map[string][]string{
 	"copilot":      {"gpt-5.4", "claude-sonnet-4.6", "claude-haiku-4.5"},
-	"claude":       {"sonnet", "opus", "haiku", "claude-opus-4-8", "claude-sonnet-4-6", "claude-haiku-4-5"},
-	"openclaude":   {"sonnet", "opus", "haiku", "claude-opus-4-8", "claude-sonnet-4-6", "claude-haiku-4-5"},
+	"claude":       claudeModelSuggestions,
+	"openclaude":   claudeModelSuggestions,
 	"codex":        {"gpt-5.1-codex", "gpt-5.1-codex-mini", "gpt-5.1", "o4-mini"},
 	"praimate-cli": {"qwen2.5-coder:7b", "qwen2.5-coder:14b", "llama3.2", "mistral", "deepseek-coder-v2", "gpt-4o"},
 }

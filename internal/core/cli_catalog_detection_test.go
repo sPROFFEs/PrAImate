@@ -69,3 +69,18 @@ func TestCLIModelCatalogueCodexLiveListReplacesFallback(t *testing.T) {
 		t.Fatalf("unavailable defaults leaked into live catalogue: %v", got)
 	}
 }
+
+func TestClaudeCLIsSuggestPinnedModelVersions(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	for _, cli := range []string{"claude", "openclaude"} {
+		models, err := listCLIModelsUncached(context.Background(), cli)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"sonnet", "opus", "haiku", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"} {
+			if !slices.Contains(models, want) {
+				t.Errorf("%s suggestions %v do not include %q", cli, models, want)
+			}
+		}
+	}
+}
